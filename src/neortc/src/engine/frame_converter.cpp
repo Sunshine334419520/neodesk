@@ -11,7 +11,10 @@
 #include "api/video/i420_buffer.h"
 #include "api/video/video_frame_buffer.h"
 #include "media/video_frame_buffer.h"
+#include "api/units/timestamp.h"
 #include "rtc_base/time_utils.h"
+#include "system_wrappers/include/clock.h"
+#include "system_wrappers/include/ntp_time.h"
 
 namespace neortc::internal {
 namespace {
@@ -23,11 +26,27 @@ using neortc::PixelFormat;
 using neortc::Result;
 using neortc::VideoFrame;
 
-int64_t ToWebRtcTimestamp(std::chrono::microseconds timestamp) {
-  if (timestamp.count() > 0) {
-    return timestamp.count();
+int64_t SteadyNowUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+int64_t ToWebRtcSteadyUs(std::chrono::microseconds capture_timestamp) {
+  const int64_t offset =
+      static_cast<int64_t>(webrtc::TimeMicros()) - SteadyNowUs();
+  if (capture_timestamp.count() > 0) {
+    return capture_timestamp.count() + offset;
   }
   return static_cast<int64_t>(webrtc::TimeMicros());
+}
+
+int64_t UtcToLocalSteadyUs(int64_t utc_us) {
+  const int64_t system_now_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  return SteadyNowUs() + (utc_us - system_now_us);
 }
 
 webrtc::scoped_refptr<webrtc::I420Buffer> FrameToI420Buffer(
@@ -173,10 +192,17 @@ Result<webrtc::VideoFrame> ToWebRtcVideoFrame(const VideoFrame& frame) {
     webrtc_buffer = std::move(i420);
   }
 
-  const int64_t timestamp_us = ToWebRtcTimestamp(frame.timestamp());
-  webrtc::VideoFrame webrtc_frame(webrtc_buffer, webrtc::kVideoRotation_0,
-                                  timestamp_us);
-  return webrtc_frame;
+  const int64_t capture_us = ToWebRtcSteadyUs(frame.timestamp());
+  const int64_t capture_ntp_ms =
+      webrtc::Clock::GetRealTimeClock()
+          ->ConvertTimestampToNtpTime(webrtc::Timestamp::Micros(capture_us))
+          .ToMs();
+  return webrtc::VideoFrame::Builder()
+      .set_video_frame_buffer(webrtc_buffer)
+      .set_timestamp_us(capture_us)
+      .set_ntp_time_ms(capture_ntp_ms)
+      .set_rotation(webrtc::kVideoRotation_0)
+      .build();
 }
 
 Result<VideoFrame> FromWebRtcVideoFrame(const webrtc::VideoFrame& frame) {
@@ -203,7 +229,43 @@ Result<VideoFrame> FromWebRtcVideoFrame(const webrtc::VideoFrame& frame) {
   const std::chrono::microseconds timestamp{frame.timestamp_us()};
   auto neo_buffer = std::make_shared<WebRtcI420FrameBuffer>(
       std::move(owner), i420, timestamp);
-  return neortc::detail::VideoFrameAccess::Wrap(std::move(neo_buffer));
+
+  neortc::VideoFrameTiming timing;
+  const int64_t webrtc_to_steady_us =
+      SteadyNowUs() - static_cast<int64_t>(webrtc::TimeMicros());
+  if (!frame.packet_infos().empty()) {
+    int64_t earliest_receive_us = 0;
+    bool has_capture = false;
+    for (const auto& info : frame.packet_infos()) {
+      const int64_t receive_us = info.receive_time().us();
+      if (receive_us > 0 &&
+          (earliest_receive_us == 0 || receive_us < earliest_receive_us)) {
+        earliest_receive_us = receive_us;
+      }
+      if (!has_capture && info.absolute_capture_time().has_value() &&
+          info.absolute_capture_time()->absolute_capture_timestamp != 0) {
+        const int64_t utc_us =
+            webrtc::Clock::NtpToUtc(webrtc::NtpTime(
+                info.absolute_capture_time()->absolute_capture_timestamp))
+                .us();
+        if (utc_us > 0) {
+          timing.capture_timestamp_us = UtcToLocalSteadyUs(utc_us);
+          has_capture = true;
+        }
+      }
+    }
+    if (earliest_receive_us > 0) {
+      timing.receive_timestamp_us =
+          earliest_receive_us + webrtc_to_steady_us;
+    }
+  }
+  if (frame.processing_time().has_value()) {
+    timing.decode_start_us =
+        frame.processing_time()->start.us() + webrtc_to_steady_us;
+    timing.decode_finish_us =
+        frame.processing_time()->finish.us() + webrtc_to_steady_us;
+  }
+  return neortc::detail::VideoFrameAccess::Wrap(std::move(neo_buffer), timing);
 }
 
 }  // namespace neortc::internal

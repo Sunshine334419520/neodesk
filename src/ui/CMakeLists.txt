@@ -9,7 +9,7 @@ slint_target_sources(neodesk_ui
 )
 target_include_directories(neodesk_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(neodesk_ui
-  PUBLIC Neodesk::ipc Neodesk::client Neodesk::platform NeoBase::neobase Slint::Slint
+  PUBLIC Neodesk::ipc Neodesk::client Neodesk::platform Neodesk::observability NeoBase::neobase Slint::Slint
 )
 target_compile_features(neodesk_ui PUBLIC cxx_std_20)
 

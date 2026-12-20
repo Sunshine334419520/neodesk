@@ -9,6 +9,7 @@
 
 #include "hostd/hostd_service.h"
 #include "ipc/endpoint_paths.h"
+#include "observability/logging.h"
 
 namespace {
 
@@ -25,6 +26,11 @@ void PrintUsage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  neodesk::observability::LoggingOptions logging;
+  logging.process_name = "hostd";
+  logging.log_dir = neodesk::observability::DefaultLogDirectory("hostd");
+  logging.console = true;
+  neodesk::observability::InitializeLogging(logging);
   auto paths = neodesk::ipc::DefaultIpcPaths();
   std::string socket_path = paths.socket_path;
   std::string token_path = paths.token_path;
@@ -104,5 +110,6 @@ int main(int argc, char** argv) {
   }
   service->Stop();
   std::printf("neodesk-hostd: stopped\n");
+  neodesk::observability::ShutdownLogging();
   return 0;
 }

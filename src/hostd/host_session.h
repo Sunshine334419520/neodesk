@@ -45,8 +45,12 @@ class HostSession {
   ipc::Result<void> Revoke();
   void RefreshPermissions();
 
+  // Diagnostics recording toggle (detailed per-frame/latency metrics).
+  void SetDiagnosticsEnabled(bool enabled);
+
   // Real-mode state fields (merged into HostdService state snapshot).
   nlohmann::json Snapshot() const;
+  nlohmann::json DiagnosticsSnapshot() const;
 
  private:
   struct Impl;

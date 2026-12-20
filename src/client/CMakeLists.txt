@@ -10,7 +10,7 @@ target_include_directories(neodesk_client PRIVATE
   "${NEODESK_SRC_DIR}/neortc/src"
 )
 target_link_libraries(neodesk_client
-  PUBLIC Neodesk::platform NeoBase::neobase
+  PUBLIC Neodesk::platform Neodesk::observability NeoBase::neobase
   PRIVATE neortc_internal
 )
 target_compile_features(neodesk_client PUBLIC cxx_std_20)

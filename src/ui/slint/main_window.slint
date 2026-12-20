@@ -542,6 +542,7 @@ export component SessionWindow inherits Window {
     callback release_control();
     callback disconnect_session();
     callback cycle_resolution();
+    callback open_diagnostics();
 
     property <string> video_mode_text:
         root.video_mode == "auto" ? "Auto"
@@ -625,7 +626,7 @@ export component SessionWindow inherits Window {
     floating := Rectangle {
         x: root.bar_x;
         y: root.bar_y;
-        width: root.expanded ? 710px : 42px;
+        width: root.expanded ? 820px : 42px;
         height: 42px;
         border-radius: 21px;
         background: #0D131DF2;
@@ -865,6 +866,14 @@ export component SessionWindow inherits Window {
             }
 
             FloatingButton {
+                label: "Diag";
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.open_diagnostics();
+                }
+            }
+
+            FloatingButton {
                 label: root.joined ? "Disconnect" : "Close";
                 y: (parent.height - self.height) / 2;
                 clicked => {
@@ -905,6 +914,7 @@ export component SettingsWindow inherits Window {
     callback toggle_host(bool);
     callback request_permission(string);
     callback request_input_capture_permission();
+    callback open_diagnostics();
 
     Rectangle {
         x: 0;
@@ -948,6 +958,14 @@ export component SettingsWindow inherits Window {
                     text: "Hosting configuration and runtime diagnostics";
                     color: #718096;
                     font-size: 12px;
+                }
+            }
+
+            ActionButton {
+                label: "Diagnostics";
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.open_diagnostics();
                 }
             }
 
@@ -1237,6 +1255,234 @@ export component SettingsWindow inherits Window {
                     value: root.status_message;
                 }
             }
+        }
+    }
+}
+
+export component DiagnosticsWindow inherits Window {
+    width: 880px;
+    height: 600px;
+    title: "NeoDesk Diagnostics";
+    background: #0A0E14;
+
+    in-out property <bool> is_host: true;
+    in-out property <bool> recording: false;
+    in-out property <string> recording_since: "—";
+    in-out property <string> updated_at: "—";
+    in-out property <string> error_message: "";
+
+    in-out property <string> host_session: "—";
+    in-out property <string> host_permissions: "—";
+    in-out property <string> host_capture: "—";
+    in-out property <string> host_scheduler: "—";
+    in-out property <string> host_encode: "—";
+    in-out property <string> host_network: "—";
+    in-out property <string> host_input: "—";
+    in-out property <string> host_lease: "—";
+    in-out property <string> host_latency: "—";
+
+    in-out property <string> ctrl_session: "—";
+    in-out property <string> ctrl_video: "—";
+    in-out property <string> ctrl_render: "—";
+    in-out property <string> ctrl_network: "—";
+    in-out property <string> ctrl_decode: "—";
+    in-out property <string> ctrl_latency: "—";
+    in-out property <string> ctrl_breakdown: "—";
+    in-out property <string> ctrl_input: "—";
+
+    callback close_diagnostics();
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(180deg, #0F1622 0%, #0A0E14 100%);
+    }
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 200px;
+        background: @linear-gradient(180deg, #111B2E 0%, #0A0E1400 100%);
+    }
+
+    VerticalLayout {
+        padding-left: 26px;
+        padding-right: 26px;
+        padding-top: 22px;
+        padding-bottom: 22px;
+        spacing: 14px;
+
+        HorizontalLayout {
+            height: 44px;
+            spacing: 12px;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: "Diagnostics";
+                    color: #F3F7FC;
+                    font-size: 22px;
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: "Current endpoint performance metrics";
+                    color: #718096;
+                    font-size: 12px;
+                }
+            }
+
+            ActionButton {
+                label: "Close";
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.close_diagnostics();
+                }
+            }
+        }
+
+        // Summary card
+        Rectangle {
+            border-radius: 16px;
+            background: @linear-gradient(135deg, #121924 0%, #0E131C 100%);
+            border-width: 1px;
+            border-color: #202A38;
+
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 14px;
+                padding-bottom: 14px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: root.is_host ? "HOST ENDPOINT" : "CONTROLLER ENDPOINT";
+                        color: root.is_host ? #60A5FA : #A78BFA;
+                        font-size: 11px;
+                        font-weight: 700;
+                        letter-spacing: 1.4px;
+                        vertical-alignment: center;
+                    }
+
+                    Badge {
+                        text: root.recording ? "Recording" : "Idle";
+                        tone: root.recording ? #34D399 : #94A3B8;
+                        fill: root.recording ? #0F2E22 : #141A22;
+                        edge: root.recording ? #1F6B4E : #232C38;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        width: 0px;
+                        background: transparent;
+                    }
+
+                    Text {
+                        text: "Recording since " + root.recording_since + "  ·  Updated " + root.updated_at;
+                        color: #7C8BA0;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: "Detailed performance metrics are collected only while this window is open. Closing it stops recording immediately; always-on counters and important logs continue.";
+                    color: #7C8BA0;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Host metrics
+        if root.is_host : Rectangle {
+            vertical-stretch: 1;
+            border-radius: 16px;
+            background: @linear-gradient(135deg, #101620 0%, #0C1118 100%);
+            border-width: 1px;
+            border-color: #1E2836;
+
+            VerticalLayout {
+                alignment: start;
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 14px;
+                padding-bottom: 10px;
+                spacing: 4px;
+
+                Text {
+                    text: "HOST PIPELINE";
+                    color: #60A5FA;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 1.4px;
+                }
+
+                Rectangle { height: 6px; background: transparent; }
+
+                DiagnosticRow { label: "Session"; value: root.host_session; }
+                DiagnosticRow { label: "Permissions"; value: root.host_permissions; }
+                DiagnosticRow { label: "Capture"; value: root.host_capture; }
+                DiagnosticRow { label: "Scheduler"; value: root.host_scheduler; }
+                DiagnosticRow { label: "Encode"; value: root.host_encode; }
+                DiagnosticRow { label: "Network"; value: root.host_network; }
+                DiagnosticRow { label: "Input"; value: root.host_input; }
+                DiagnosticRow { label: "Lease"; value: root.host_lease; }
+                DiagnosticRow { label: "Latency"; value: root.host_latency; }
+            }
+        }
+
+        // Controller metrics
+        if !root.is_host : Rectangle {
+            vertical-stretch: 1;
+            border-radius: 16px;
+            background: @linear-gradient(135deg, #101620 0%, #0C1118 100%);
+            border-width: 1px;
+            border-color: #1E2836;
+
+            VerticalLayout {
+                alignment: start;
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 14px;
+                padding-bottom: 10px;
+                spacing: 4px;
+
+                Text {
+                    text: "CONTROLLER PIPELINE";
+                    color: #A78BFA;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 1.4px;
+                }
+
+                Rectangle { height: 6px; background: transparent; }
+
+                DiagnosticRow { label: "Session"; value: root.ctrl_session; }
+                DiagnosticRow { label: "Video"; value: root.ctrl_video; }
+                DiagnosticRow { label: "Render"; value: root.ctrl_render; }
+                DiagnosticRow { label: "Network"; value: root.ctrl_network; }
+                DiagnosticRow { label: "Decode"; value: root.ctrl_decode; }
+                DiagnosticRow { label: "Latency"; value: root.ctrl_latency; }
+                DiagnosticRow { label: "Breakdown"; value: root.ctrl_breakdown; }
+                DiagnosticRow { label: "Input"; value: root.ctrl_input; }
+            }
+        }
+
+        if root.error_message != "" : Text {
+            text: root.error_message;
+            color: #FDA4AF;
+            font-size: 11px;
+            wrap: word-wrap;
         }
     }
 }

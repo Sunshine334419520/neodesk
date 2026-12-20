@@ -427,6 +427,13 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
   ASSERT_TRUE(first_frame.has_value());
   EXPECT_EQ(first_frame->width(), 320);
   EXPECT_EQ(first_frame->height(), 180);
+  const auto first_timing = first_frame->timing();
+  EXPECT_GT(first_timing.capture_timestamp_us, 0);
+  EXPECT_GT(first_timing.receive_timestamp_us, 0);
+  EXPECT_GT(first_timing.decode_start_us, 0);
+  EXPECT_GT(first_timing.decode_finish_us, first_timing.decode_start_us);
+  EXPECT_LT(first_timing.capture_timestamp_us,
+            first_timing.receive_timestamp_us + 5000000);
 
   // A second controller can join with the same code while the first is
   // still connected and controlling.
@@ -567,6 +574,40 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
   ASSERT_TRUE(WaitUntil([&] {
     return controller3->Snapshot().value("video_mode", "") == "auto";
   }, 3000ms));
+
+  // On-demand diagnostics recording: enable starts fresh detailed metrics,
+  // disable stops and clears latency samples.
+  auto diag_on = client->Call("host.diagnostics.set_enabled",
+                              {{"enabled", true}}, 3000ms);
+  ASSERT_TRUE(diag_on.has_value()) << diag_on.error().message;
+  EXPECT_EQ(diag_on->value("role", ""), "host");
+  EXPECT_TRUE(diag_on->value("recording", false));
+  EXPECT_GT(diag_on->value("recording_started_at_ms", std::int64_t{0}), 0);
+  ASSERT_TRUE(WaitUntil([&] {
+    auto snap = client->Call("host.diagnostics.snapshot",
+                             nlohmann::json::object(), 2000ms);
+    return snap && snap->contains("metrics") &&
+           snap->at("metrics").value("detailed_enabled", false) &&
+           !snap->at("metrics").at("latencies").empty() &&
+           snap->at("metrics").at("counters").contains(
+               "capture.captured_frames") &&
+           snap->at("metrics").at("counters").contains(
+               "scheduler.pushed");
+  }, 5000ms))
+      << "detailed diagnostics metrics were not populated";
+  auto diag_off = client->Call("host.diagnostics.set_enabled",
+                               {{"enabled", false}}, 3000ms);
+  ASSERT_TRUE(diag_off.has_value()) << diag_off.error().message;
+  EXPECT_FALSE(diag_off->value("recording", true));
+  EXPECT_TRUE(diag_off->at("metrics").at("latencies").empty());
+
+  controller3->SetDiagnosticsEnabled(true);
+  const auto controller_diag = controller3->DiagnosticsSnapshot();
+  EXPECT_EQ(controller_diag.value("role", ""), "controller");
+  EXPECT_TRUE(controller_diag.value("recording", false));
+  EXPECT_TRUE(controller_diag.at("metrics").contains("counters"));
+  controller3->SetDiagnosticsEnabled(false);
+  EXPECT_FALSE(controller3->DiagnosticsSnapshot().value("recording", true));
 
   auto disabled =
       client->Call("host.set_enabled", {{"enabled", false}}, 3000ms);

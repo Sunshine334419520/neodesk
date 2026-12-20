@@ -1,5 +1,6 @@
 #include "client/video_presenter.h"
 
+#include <chrono>
 #include <string_view>
 
 #include "media/video_frame_buffer.h"
@@ -40,6 +41,10 @@ neortc::Result<platform::NativeVideoFrame> ToNativeVideoFrame(
       native.kind = platform::NativeFrameKind::CpuI420;
       native.width = frame.width();
       native.height = frame.height();
+      native.timestamp_us = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
       native.y = frame.plane(0).data();
       native.u = frame.plane(1).data();
       native.v = frame.plane(2).data();
@@ -72,6 +77,10 @@ neortc::Result<platform::NativeVideoFrame> ToNativeVideoFrame(
   native.handle = handle;
   native.width = buffer->width();
   native.height = buffer->height();
+  native.timestamp_us = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
   return native;
 #else
   (void)handle;
@@ -90,6 +99,11 @@ void VideoSurfaceSink::OnFrame(const neortc::VideoFrame& frame) {
     skipped_frames_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
+  const auto timing = frame.timing();
+  native->capture_timestamp_us = timing.capture_timestamp_us;
+  native->receive_timestamp_us = timing.receive_timestamp_us;
+  native->decode_start_us = timing.decode_start_us;
+  native->decode_finish_us = timing.decode_finish_us;
   surface_.SubmitFrame(*native);
   submitted_frames_.fetch_add(1, std::memory_order_relaxed);
 }

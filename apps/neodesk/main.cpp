@@ -7,6 +7,7 @@
 #include <string>
 
 #include "ipc/endpoint_paths.h"
+#include "observability/logging.h"
 #include "ui/host_ui.h"
 
 namespace {
@@ -22,6 +23,11 @@ void PrintUsage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  neodesk::observability::LoggingOptions logging;
+  logging.process_name = "neodesk";
+  logging.log_dir = neodesk::observability::DefaultLogDirectory("neodesk");
+  logging.console = true;
+  neodesk::observability::InitializeLogging(logging);
   auto paths = neodesk::ipc::DefaultIpcPaths();
   std::string socket_path = paths.socket_path;
   std::string token_path = paths.token_path;
@@ -81,5 +87,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   auto ui = std::move(*ui_result);
-  return ui->Run(auto_quit);
+  const int code = ui->Run(auto_quit);
+  neodesk::observability::ShutdownLogging();
+  return code;
 }

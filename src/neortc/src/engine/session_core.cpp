@@ -1,5 +1,8 @@
 #include "engine/session_core.h"
 
+#include "api/rtp_parameters.h"
+#include "api/rtp_transceiver_interface.h"
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -22,6 +25,24 @@
 
 namespace neortc::internal {
 namespace {
+
+const char* SessionStateName(SessionState state) {
+  switch (state) {
+    case SessionState::Created:
+      return "created";
+    case SessionState::Connecting:
+      return "connecting";
+    case SessionState::Connected:
+      return "connected";
+    case SessionState::Disconnected:
+      return "disconnected";
+    case SessionState::Failed:
+      return "failed";
+    case SessionState::Closed:
+      return "closed";
+  }
+  return "unknown";
+}
 
 Error MapRtcError(const webrtc::RTCError& error, std::string context) {
   ErrorCode code = ErrorCode::Internal;
@@ -94,6 +115,35 @@ class CreateDescriptionObserver
   Success success_;
   Failure failure_;
 };
+
+void EnableAbsoluteCaptureTimeExtensions(
+    const webrtc::scoped_refptr<webrtc::PeerConnectionInterface>& pc,
+    const webrtc::scoped_refptr<webrtc::RtpSenderInterface>& only_sender = nullptr) {
+  if (!pc) {
+    return;
+  }
+  for (const auto& transceiver : pc->GetTransceivers()) {
+    if (!transceiver ||
+        transceiver->media_type() != webrtc::MediaType::VIDEO) {
+      continue;
+    }
+    if (only_sender && transceiver->sender() != only_sender) {
+      continue;
+    }
+    auto extensions = transceiver->GetHeaderExtensionsToNegotiate();
+    bool found = false;
+    for (auto& extension : extensions) {
+      if (extension.uri == webrtc::RtpExtension::kAbsoluteCaptureTimeUri) {
+        extension.direction = webrtc::RtpTransceiverDirection::kSendRecv;
+        found = true;
+        break;
+      }
+    }
+    if (found) {
+      (void)transceiver->SetHeaderExtensionsToNegotiate(extensions);
+    }
+  }
+}
 
 class SetLocalDescriptionObserver
     : public webrtc::SetLocalDescriptionObserverInterface {
@@ -250,6 +300,18 @@ Result<void> SessionCore::Initialize() {
   return {};
 }
 
+void SessionCore::LogRtc(LogLevel level, std::string_view category,
+                         std::string_view message) const {
+  RuntimeImpl* runtime = runtime_.load(std::memory_order_acquire);
+  if (!runtime) {
+    return;
+  }
+  Logger* logger = runtime->logger();
+  if (logger) {
+    logger->Log(level, category, message);
+  }
+}
+
 void SessionCore::EmitOnDispatcher(
     std::function<void(SessionCore&)> task) {
   if (!task || !dispatcher_) {
@@ -277,6 +339,9 @@ void SessionCore::TransitionState(SessionState next) {
     changed = true;
   }
   if (changed) {
+    LogRtc(next == SessionState::Failed ? LogLevel::Warning : LogLevel::Info,
+           "session.state",
+           std::string("RTC state -> ") + SessionStateName(next));
     EmitOnDispatcher([next](SessionCore& self) {
       self.state_changed_signal_.Emit(next);
     });
@@ -439,6 +504,7 @@ Result<void> SessionCore::StartAnswer() {
   }
 
   std::weak_ptr<SessionCore> weak = weak_from_this();
+  EnableAbsoluteCaptureTimeExtensions(pc);
   auto observer = CreateDescriptionObserver::Create(
       [weak](std::unique_ptr<webrtc::SessionDescriptionInterface> desc) {
         auto self = weak.lock();
@@ -577,6 +643,8 @@ void SessionCore::ApplyRemoteIceCandidate(const IceCandidate& candidate) {
   auto parsed = webrtc::IceCandidate::Create(
       candidate.mid, candidate.mline_index, candidate.candidate, &parse_error);
   if (!parsed) {
+    LogRtc(LogLevel::Warning, "ice.invalid_candidate",
+           "Invalid remote ICE candidate: " + parse_error.description);
     EmitError(Error{ErrorCode::InvalidArgument,
                     "invalid ICE candidate: " + parse_error.description});
     return;
@@ -640,6 +708,8 @@ void SessionCore::OnDataChannel(
   if (!data_channel) {
     return;
   }
+  LogRtc(LogLevel::Info, "data_channel.received",
+         "Received data channel: " + data_channel->label());
   auto impl =
       std::make_shared<DataChannelImpl>(data_channel, dispatcher_);
   {
@@ -652,7 +722,13 @@ void SessionCore::OnDataChannel(
 }
 
 void SessionCore::OnIceGatheringChange(
-    webrtc::PeerConnectionInterface::IceGatheringState /*new_state*/) {}
+    webrtc::PeerConnectionInterface::IceGatheringState new_state) {
+  if (new_state ==
+      webrtc::PeerConnectionInterface::IceGatheringState::kIceGatheringComplete) {
+    LogRtc(LogLevel::Info, "ice.gathering_complete",
+           "ICE candidate gathering complete");
+  }
+}
 
 void SessionCore::OnIceCandidate(const webrtc::IceCandidate* candidate) {
   HandleLocalIceCandidate(candidate);
@@ -687,6 +763,8 @@ void SessionCore::OnTrack(
   if (!transceiver) {
     return;
   }
+  LogRtc(LogLevel::Info, "video.track_received",
+         "Remote video track received");
   auto receiver = transceiver->receiver();
   if (!receiver) {
     return;
@@ -768,6 +846,7 @@ Result<std::unique_ptr<VideoPublisher>> SessionCore::PublishVideo(
       return;
     }
     sender = add_result.MoveValue();
+    EnableAbsoluteCaptureTimeExtensions(pc, sender);
     if (options.max_bitrate_kbps.has_value() ||
         options.max_framerate.has_value()) {
       auto params = sender->GetParameters();
@@ -840,8 +919,12 @@ Result<DataChannel*> SessionCore::CreateDataChannel(
   }
   auto created = pc->CreateDataChannelOrError(std::string(label), &init);
   if (!created.ok()) {
+    LogRtc(LogLevel::Error, "data_channel.create_failed",
+           "Failed to create data channel: " + std::string(label));
     return MapRtcError(created.error(), "failed to create data channel");
   }
+  LogRtc(LogLevel::Info, "data_channel.created",
+         "Created data channel: " + std::string(label));
   auto impl =
       std::make_shared<DataChannelImpl>(created.MoveValue(), dispatcher_);
   {
@@ -892,10 +975,21 @@ void SessionCore::HandleStatsReport(
       }
       VideoSenderStats sender;
       sender.bytes_sent = outbound->bytes_sent.value_or(0);
+      sender.packets_sent = outbound->packets_sent.value_or(0);
+      sender.retransmitted_packets_sent =
+          outbound->retransmitted_packets_sent.value_or(0);
       sender.frames_encoded = outbound->frames_encoded.value_or(0);
       sender.key_frames_encoded =
           outbound->key_frames_encoded.value_or(0);
       sender.fps = outbound->frames_per_second.value_or(0.0);
+      sender.frame_width = outbound->frame_width.value_or(0);
+      sender.frame_height = outbound->frame_height.value_or(0);
+      sender.target_bitrate_kbps =
+          outbound->target_bitrate.value_or(0.0) / 1000.0;
+      sender.total_encode_time_ms =
+          outbound->total_encode_time.value_or(0.0) * 1000.0;
+      sender.nack_count = outbound->nack_count.value_or(0);
+      sender.pli_count = outbound->pli_count.value_or(0);
       sent_bytes = sender.bytes_sent;
       stats.video_sender = sender;
       break;
@@ -907,12 +1001,93 @@ void SessionCore::HandleStatsReport(
       }
       VideoReceiverStats receiver;
       receiver.bytes_received = inbound->bytes_received.value_or(0);
+      receiver.packets_received =
+          inbound->packets_received.value_or(0);
       receiver.frames_decoded = inbound->frames_decoded.value_or(0);
       receiver.frames_dropped = inbound->frames_dropped.value_or(0);
+      receiver.key_frames_decoded =
+          inbound->key_frames_decoded.value_or(0);
       receiver.fps = inbound->frames_per_second.value_or(0.0);
+      receiver.frame_width = inbound->frame_width.value_or(0);
+      receiver.frame_height = inbound->frame_height.value_or(0);
+      receiver.jitter_ms = inbound->jitter.value_or(0.0) * 1000.0;
+      receiver.total_decode_time_ms =
+          inbound->total_decode_time.value_or(0.0) * 1000.0;
+      receiver.jitter_buffer_delay_ms =
+          inbound->jitter_buffer_delay.value_or(0.0) * 1000.0;
+      receiver.nack_count = inbound->nack_count.value_or(0);
+      receiver.pli_count = inbound->pli_count.value_or(0);
+      const int32_t lost = inbound->packets_lost.value_or(0);
+      receiver.packets_lost =
+          lost > 0 ? static_cast<uint32_t>(lost) : 0;
       received_bytes = receiver.bytes_received;
       stats.video_receiver = receiver;
       break;
+    }
+    for (const auto* remote_inbound :
+         report->GetStatsOfType<webrtc::RTCRemoteInboundRtpStreamStats>()) {
+      if (!remote_inbound->kind.has_value() ||
+          *remote_inbound->kind != "video") {
+        continue;
+      }
+      if (stats.video_sender.has_value()) {
+        if (remote_inbound->round_trip_time.has_value()) {
+          stats.video_sender->rtt_ms =
+              *remote_inbound->round_trip_time * 1000.0;
+        }
+        if (remote_inbound->fraction_lost.has_value()) {
+          const double fraction = *remote_inbound->fraction_lost;
+          stats.video_sender->packet_loss_percent =
+              (fraction <= 1.0 ? fraction * 100.0 : fraction);
+        }
+      }
+      break;
+    }
+    for (const auto* remote_outbound :
+         report->GetStatsOfType<webrtc::RTCRemoteOutboundRtpStreamStats>()) {
+      if (!remote_outbound->kind.has_value() ||
+          *remote_outbound->kind != "video") {
+        continue;
+      }
+      if (stats.video_receiver.has_value() &&
+          remote_outbound->round_trip_time.has_value()) {
+        stats.video_receiver->rtt_ms =
+            *remote_outbound->round_trip_time * 1000.0;
+      }
+      break;
+    }
+    for (const auto* pair :
+         report->GetStatsOfType<webrtc::RTCIceCandidatePairStats>()) {
+      if (!pair->nominated.value_or(false) &&
+          !(pair->state.has_value() && *pair->state == "succeeded")) {
+        continue;
+      }
+      if (pair->current_round_trip_time.has_value()) {
+        const double rtt_ms =
+            *pair->current_round_trip_time * 1000.0;
+        if (stats.video_sender.has_value() && stats.video_sender->rtt_ms == 0.0) {
+          stats.video_sender->rtt_ms = rtt_ms;
+        }
+        if (stats.video_receiver.has_value() &&
+            stats.video_receiver->rtt_ms == 0.0) {
+          stats.video_receiver->rtt_ms = rtt_ms;
+        }
+      }
+      if (pair->available_outgoing_bitrate.has_value() &&
+          stats.video_sender.has_value()) {
+        stats.video_sender->available_send_bitrate_kbps =
+            *pair->available_outgoing_bitrate / 1000.0;
+      }
+      break;
+    }
+    if (stats.video_receiver.has_value()) {
+      const uint64_t received = stats.video_receiver->packets_received;
+      const uint64_t lost = stats.video_receiver->packets_lost;
+      if (received + lost > 0) {
+        stats.video_receiver->packet_loss_percent =
+            static_cast<double>(lost) * 100.0 /
+            static_cast<double>(received + lost);
+      }
     }
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);

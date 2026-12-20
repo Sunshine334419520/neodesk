@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -292,6 +293,11 @@ class MetalVideoSurface final : public VideoSurface {
         replaced_pending = true;
       }
       pending_buffer_ = buffer;
+      pending_timestamp_us_ = frame.timestamp_us;
+      pending_capture_timestamp_us_ = frame.capture_timestamp_us;
+      pending_receive_timestamp_us_ = frame.receive_timestamp_us;
+      pending_decode_start_us_ = frame.decode_start_us;
+      pending_decode_finish_us_ = frame.decode_finish_us;
     }
     if (replaced_pending) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
@@ -320,6 +326,11 @@ class MetalVideoSurface final : public VideoSurface {
   VideoSurfaceConfig Config() const override {
     std::lock_guard<std::mutex> lock(config_mutex_);
     return config_;
+  }
+
+  void SetPresentationCallback(PresentationCallback callback) override {
+    std::lock_guard<std::mutex> lock(presentation_mutex_);
+    presentation_callback_ = std::move(callback);
   }
 
   VideoSurfaceStats Stats() const override {
@@ -442,6 +453,11 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
       CVPixelBufferRelease(pending_buffer_);
       pending_buffer_ = nullptr;
     }
+    pending_timestamp_us_ = 0;
+    pending_capture_timestamp_us_ = 0;
+    pending_receive_timestamp_us_ = 0;
+    pending_decode_start_us_ = 0;
+    pending_decode_finish_us_ = 0;
   }
 
   void RenderLatest() {
@@ -449,10 +465,25 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
       return;
     }
     CVPixelBufferRef buffer = nullptr;
+    std::uint64_t frame_timestamp_us = 0;
+    std::int64_t capture_timestamp_us = 0;
+    std::int64_t receive_timestamp_us = 0;
+    std::int64_t decode_start_us = 0;
+    std::int64_t decode_finish_us = 0;
     {
       std::lock_guard<std::mutex> lock(frame_mutex_);
       buffer = pending_buffer_;
       pending_buffer_ = nullptr;
+      frame_timestamp_us = pending_timestamp_us_;
+      pending_timestamp_us_ = 0;
+      capture_timestamp_us = pending_capture_timestamp_us_;
+      pending_capture_timestamp_us_ = 0;
+      receive_timestamp_us = pending_receive_timestamp_us_;
+      pending_receive_timestamp_us_ = 0;
+      decode_start_us = pending_decode_start_us_;
+      pending_decode_start_us_ = 0;
+      decode_finish_us = pending_decode_finish_us_;
+      pending_decode_finish_us_ = 0;
     }
     if (!buffer) {
       return;
@@ -650,6 +681,24 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
         CFRelease(y_cv);
         CFRelease(uv_cv);
         CVPixelBufferRelease(buffer);
+        PresentationCallback callback;
+        {
+          std::lock_guard<std::mutex> lock(presentation_mutex_);
+          callback = presentation_callback_;
+        }
+        if (callback) {
+          PresentedFrameInfo info;
+          info.frame_timestamp_us = frame_timestamp_us;
+          info.presented_at_us = static_cast<std::int64_t>(
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count());
+          info.capture_timestamp_us = capture_timestamp_us;
+          info.receive_timestamp_us = receive_timestamp_us;
+          info.decode_start_us = decode_start_us;
+          info.decode_finish_us = decode_finish_us;
+          callback(info);
+        }
       }];
       [command_buffer presentDrawable:drawable];
       [command_buffer commit];
@@ -663,6 +712,13 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
 
   std::mutex frame_mutex_;
   CVPixelBufferRef pending_buffer_ = nullptr;
+  std::uint64_t pending_timestamp_us_ = 0;
+  std::int64_t pending_capture_timestamp_us_ = 0;
+  std::int64_t pending_receive_timestamp_us_ = 0;
+  std::int64_t pending_decode_start_us_ = 0;
+  std::int64_t pending_decode_finish_us_ = 0;
+  std::mutex presentation_mutex_;
+  PresentationCallback presentation_callback_;
 
   dispatch_source_t frame_source_ = nullptr;
   id<MTLDevice> device_ = nil;

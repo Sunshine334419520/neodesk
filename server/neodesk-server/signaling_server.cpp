@@ -11,6 +11,7 @@
 
 #include "net/http.h"
 #include "protocol/message.h"
+#include "observability/logging.h"
 #include "protocol/payloads.h"
 
 namespace neodesk::server {
@@ -248,6 +249,11 @@ void SignalingServer::HandleHttp(net::TcpSocket& socket, std::string head) {
       SendErrorJson(socket, created.error());
       return;
     }
+    neodesk::observability::Info(
+        "server", "session.created", "Pairing session created",
+        {{"session_id", created->session_id},
+         {"host_id", host_id},
+         {"host_name", host_name}});
     SendJson(socket, 201,
              nlohmann::json{{"session_id", created->session_id},
                             {"pairing_code", created->pairing_code},
@@ -274,9 +280,17 @@ void SignalingServer::HandleHttp(net::TcpSocket& socket, std::string head) {
                                        body.value("participant_id", ""),
                                        body.value("display_name", ""));
     if (!joined) {
+      neodesk::observability::Warn(
+          "server", "session.join_rejected", "Pairing join rejected",
+          {{"error", joined.error().message}});
       SendErrorJson(socket, joined.error());
       return;
     }
+    neodesk::observability::Info(
+        "server", "session.joined", "Participant joined session",
+        {{"session_id", joined->session_id},
+         {"participant_id", joined->participant_id},
+         {"role", joined->role}});
     SendJson(socket, 200,
              nlohmann::json{{"session_id", joined->session_id},
                             {"participant_id", joined->participant_id},
@@ -381,6 +395,12 @@ bool SignalingServer::HandleJoin(const std::shared_ptr<Connection>& conn,
   auto auth = registry_.Authenticate(envelope.session, envelope.from,
                                      payload->token, payload->role);
   if (!auth) {
+    neodesk::observability::Warn(
+        "server", "ws.join_rejected", "WebSocket join rejected",
+        {{"session_id", envelope.session},
+         {"participant_id", envelope.from},
+         {"role", payload->role},
+         {"error", auth.error().message}});
     SendError(conn, auth.error().code == ErrorCode::Unauthorized
                        ? "auth_failed"
                        : "invalid_state",
@@ -400,6 +420,11 @@ bool SignalingServer::HandleJoin(const std::shared_ptr<Connection>& conn,
       if (peer &&
           (peer->participant_id == conn->participant_id ||
            (conn->role == "host" && peer->role == "host"))) {
+        neodesk::observability::Warn(
+            "server", "ws.already_joined", "Duplicate WebSocket join",
+            {{"session_id", conn->session_id},
+             {"participant_id", conn->participant_id},
+             {"role", conn->role}});
         SendError(conn, "already_joined",
                   "participant or host is already connected");
         return false;
@@ -409,6 +434,11 @@ bool SignalingServer::HandleJoin(const std::shared_ptr<Connection>& conn,
     session_connections.push_back(conn);
   }
   conn->joined = true;
+  neodesk::observability::Info(
+      "server", "ws.joined", "WebSocket participant joined",
+      {{"session_id", conn->session_id},
+       {"participant_id", conn->participant_id},
+       {"role", conn->role}});
 
   protocol::SessionJoinedPayload joined;
   joined.session = conn->session_id;
@@ -462,8 +492,16 @@ void SignalingServer::UnregisterConnection(
       connections_.erase(it);
     }
   }
+  neodesk::observability::Info(
+      "server", "ws.disconnected", "WebSocket participant disconnected",
+      {{"session_id", session_id},
+       {"participant_id", conn->participant_id},
+       {"role", conn->role}});
   if (host_left) {
     registry_.EndSession(session_id);
+    neodesk::observability::Info("server", "session.ended",
+                                 "Session ended (host left)",
+                                 {{"session_id", session_id}});
   }
   protocol::SessionPeerLeftPayload left{conn->participant_id};
   protocol::Envelope envelope;

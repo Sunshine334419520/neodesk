@@ -19,6 +19,9 @@
 #include "core/session_domain.h"
 #include "hostd/frame_scheduler.h"
 #include "neortc/neortc.h"
+#include "observability/logging.h"
+#include "observability/neortc_logger.h"
+#include "observability/metrics.h"
 #include "protocol/input_event.h"
 #include "protocol/message.h"
 #include "protocol/payloads.h"
@@ -259,7 +262,13 @@ struct HostSession::Impl {
       capture_error.clear();
       peers_.clear();
       controller_id.clear();
+      last_capture_sample_time_ = {};
+      last_capture_sample_frames_ = 0;
+      last_frame_timestamp_us_ = 0;
+      lease_pending_since_ = {};
+      lease_granted_since_ = {};
     }
+    metrics_->ResetAll();
     RequestHostPermissionsIfNeeded();
     RefreshInputState();
     {
@@ -290,6 +299,12 @@ struct HostSession::Impl {
       host_token = created->host_token;
       domain = std::make_unique<core::SessionDomain>(session_id, 30s);
     }
+    observability::Info("hostd", "signaling.session_created",
+                        "Pairing session created",
+                        {{"session_id", created->session_id},
+                         {"host_id", options.host_id},
+                         {"host_name", options.host_name},
+                         {"server_url", options.server_url}});
     Notify();
 
     signaling::WebSocketSignalingOptions ws_options;
@@ -322,6 +337,10 @@ struct HostSession::Impl {
       signaling_channel = std::move(*channel_result);
     }
     StartTimer();
+    observability::Info("hostd", "host.session_started",
+                        "Hosting session started",
+                        {{"session_id", session_id},
+                         {"host_id", options.host_id}});
     Notify();
     return {};
   }
@@ -381,6 +400,13 @@ struct HostSession::Impl {
       channel->Close();
       channel.reset();
     }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      lease_pending_since_ = {};
+      lease_granted_since_ = {};
+    }
+    observability::Info("hostd", "host.session_stopped",
+                        "Hosting session stopped", nlohmann::json::object());
     Notify();
   }
 
@@ -402,6 +428,7 @@ struct HostSession::Impl {
       lock.unlock();
       CheckLeaseExpiry();
       CheckPermissions();
+      SampleDiagnostics();
       lock.lock();
     }
   }
@@ -420,7 +447,19 @@ struct HostSession::Impl {
         if (injector_) {
           injector_->ReleaseAll();
         }
+        metrics_->IncrementCounter("lease.expired");
+        if (lease_granted_since_.time_since_epoch().count() != 0) {
+          const double hold_ms = std::chrono::duration<double, std::milli>(
+                                     now - lease_granted_since_)
+                                     .count();
+          metrics_->ObserveLatency("lease.hold_ms", hold_ms);
+          lease_granted_since_ = {};
+        }
         changed = true;
+        observability::Warn("hostd", "lease.expired",
+                            "Control lease expired",
+                            {{"holder", before.holder},
+                             {"session_id", session_id}});
       }
     }
     if (changed) {
@@ -438,12 +477,25 @@ struct HostSession::Impl {
       }
       const auto before = domain->Lease();
       const std::string requester = before.requester;
-      auto approved =
-          domain->ApproveControlRequest(std::chrono::steady_clock::now());
+      const auto now = std::chrono::steady_clock::now();
+      auto approved = domain->ApproveControlRequest(now);
       if (!approved) {
         return ToIpcError(approved.error());
       }
       SendLeaseGrantLocked(requester, domain->Lease());
+      metrics_->IncrementCounter("lease.grants");
+      if (lease_pending_since_.time_since_epoch().count() != 0) {
+        metrics_->ObserveLatency(
+            "lease.pending_ms",
+            std::chrono::duration<double, std::milli>(
+                now - lease_pending_since_)
+                .count());
+      }
+      lease_pending_since_ = {};
+      lease_granted_since_ = now;
+      observability::Info("hostd", "lease.granted", "Control granted",
+                          {{"holder", requester},
+                           {"session_id", session_id}});
     }
     Notify();
     return {};
@@ -458,11 +510,24 @@ struct HostSession::Impl {
       }
       const auto before = domain->Lease();
       const std::string requester = before.requester;
+      const auto now = std::chrono::steady_clock::now();
       auto denied = domain->DenyControlRequest();
       if (!denied) {
         return ToIpcError(denied.error());
       }
       SendLeaseDenyLocked(requester, domain->Lease().epoch);
+      metrics_->IncrementCounter("lease.denies");
+      if (lease_pending_since_.time_since_epoch().count() != 0) {
+        metrics_->ObserveLatency(
+            "lease.pending_ms",
+            std::chrono::duration<double, std::milli>(
+                now - lease_pending_since_)
+                .count());
+      }
+      lease_pending_since_ = {};
+      observability::Info("hostd", "lease.denied", "Control request denied",
+                          {{"requester", requester},
+                           {"session_id", session_id}});
     }
     Notify();
     return {};
@@ -489,6 +554,18 @@ struct HostSession::Impl {
       if (injector_) {
         injector_->ReleaseAll();
       }
+      metrics_->IncrementCounter("lease.revokes");
+      if (lease_granted_since_.time_since_epoch().count() != 0) {
+        metrics_->ObserveLatency(
+            "lease.hold_ms",
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - lease_granted_since_)
+                .count());
+        lease_granted_since_ = {};
+      }
+      observability::Warn("hostd", "lease.revoked", "Control revoked by host",
+                          {{"holder", before.holder},
+                           {"session_id", session_id}});
     }
     Notify();
     return {};
@@ -534,10 +611,16 @@ struct HostSession::Impl {
   void RequestHostPermissionsIfNeeded() {
     if (!options.create_capturer &&
         !platform::HasScreenCapturePermission()) {
+      observability::Info("hostd", "permissions.request",
+                          "Requesting Screen Recording permission",
+                          {{"kind", "screen_capture"}});
       (void)platform::RequestScreenCapturePermission();
     }
     if (!options.create_injector &&
         !platform::HasInputInjectionPermission()) {
+      observability::Info("hostd", "permissions.request",
+                          "Requesting Accessibility permission",
+                          {{"kind", "input_injection"}});
       (void)platform::RequestInputInjectionPermission();
     }
   }
@@ -559,6 +642,10 @@ struct HostSession::Impl {
         last_screen_permission_ = screen_granted;
         last_input_permission_ = input_granted;
         changed = true;
+        observability::Info(
+            "hostd", "permissions.changed", "Host permissions changed",
+            {{"screen_capture", screen_granted ? "granted" : "denied"},
+             {"input_injection", input_granted ? "granted" : "denied"}});
       }
       if (!options.create_injector && injector_) {
         const std::string next =
@@ -680,6 +767,8 @@ struct HostSession::Impl {
       }
       error = signaling_error.message;
     }
+    observability::Warn("hostd", "signaling.error", "Signaling error",
+                        {{"error", signaling_error.message}});
     Notify();
   }
 
@@ -692,6 +781,9 @@ struct HostSession::Impl {
       session_state = "disconnected";
       error = "signaling connection closed";
     }
+    observability::Warn("hostd", "signaling.disconnected",
+                        "Signaling connection closed",
+                        {{"session_id", session_id}});
     Notify();
   }
 
@@ -759,12 +851,17 @@ struct HostSession::Impl {
       error.clear();
       RecomputeSessionStateLocked();
     }
+    observability::Info("hostd", "session.peer_joined", "Controller joined",
+                        {{"participant_id", peer.participant},
+                         {"session_id", session_id}});
     Notify();
     StartControllerSession(peer.participant);
   }
 
   void StartControllerSession(const std::string& controller) {
-    auto runtime_result = neortc::Runtime::Create(neortc::RuntimeConfig{});
+    neortc::RuntimeConfig runtime_config;
+    runtime_config.logger = &rtc_logger_;
+    auto runtime_result = neortc::Runtime::Create(runtime_config);
     if (!runtime_result) {
       SetSessionError("failed to create RTC runtime: " +
                       runtime_result.error().message);
@@ -826,8 +923,20 @@ struct HostSession::Impl {
     }
     peer->publisher =
         std::shared_ptr<neortc::VideoPublisher>(std::move(*publisher_result));
+    observability::Info("hostd", "rtc.video_published", "Video track published",
+                        {{"participant_id", controller},
+                         {"codec", "h264"},
+                         {"max_bitrate_kbps", 4000},
+                         {"max_framerate", 30},
+                         {"screen_content", true}});
     peer->scheduler = std::make_shared<FrameScheduler>();
     peer->scheduler->SetPublisher(peer->publisher);
+    {
+      auto metrics = metrics_;
+      peer->scheduler->SetLatencyObserver([metrics](double ms) {
+        metrics->ObserveLatency("scheduler.latency_ms", ms);
+      });
+    }
 
     std::shared_ptr<signaling::WebSocketSignalingChannel> channel;
     std::string current_session;
@@ -870,7 +979,27 @@ struct HostSession::Impl {
           Notify();
         }));
     peer->subscriptions.push_back(peer->control_channel->OnOpen(
-        [this, controller]() { SendCurrentVideoConfigToPeer(controller); }));
+        [this, controller]() {
+          observability::Info("hostd", "rtc.data_channel_open",
+                              "Control data channel open",
+                              {{"participant_id", controller},
+                               {"label", "control"}});
+          SendCurrentVideoConfigToPeer(controller);
+        }));
+    peer->subscriptions.push_back(peer->input_channel->OnOpen(
+        [controller]() {
+          observability::Debug("hostd", "rtc.data_channel_open",
+                               "Input data channel open",
+                               {{"participant_id", controller},
+                                {"label", "input"}});
+        }));
+    peer->subscriptions.push_back(peer->input_events_channel->OnOpen(
+        [controller]() {
+          observability::Debug("hostd", "rtc.data_channel_open",
+                               "Input events data channel open",
+                               {{"participant_id", controller},
+                                {"label", "input-events"}});
+        }));
     peer->subscriptions.push_back(peer->control_channel->OnMessage(
         [this, controller](std::span<const std::uint8_t> data) {
           HandleControlMessage(controller, data);
@@ -937,6 +1066,23 @@ struct HostSession::Impl {
                    lease.requester == controller) ||
                   (lease.state == core::ControlLeaseState::Granted &&
                    lease.holder == controller);
+        if (release) {
+          observability::Warn("hostd", "lease.revoked",
+                              "Control revoked because holder left",
+                              {{"holder", controller},
+                               {"reason", "holder_disconnected"}});
+          metrics_->IncrementCounter("lease.revokes");
+          if (lease.state == core::ControlLeaseState::Granted &&
+              lease_granted_since_.time_since_epoch().count() != 0) {
+            metrics_->ObserveLatency(
+                "lease.hold_ms",
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - lease_granted_since_)
+                    .count());
+          }
+          lease_granted_since_ = {};
+          lease_pending_since_ = {};
+        }
         (void)domain->RemoveParticipant(controller);
       }
       controller_id = peers_.empty() ? std::string{} : peers_.begin()->first;
@@ -950,11 +1096,17 @@ struct HostSession::Impl {
     }
     if (capturer) {
       capturer->Stop();
+      observability::Info("hostd", "capture.stopped",
+                          "Screen capture stopped (no participants)",
+                          {{"session_id", session_id}});
     }
     if (release && injector) {
       injector->ReleaseAll();
     }
     DestroyPeer(peer);
+    observability::Info("hostd", "session.peer_left", "Controller left",
+                        {{"participant_id", controller},
+                         {"session_id", session_id}});
     Notify();
   }
 
@@ -973,13 +1125,29 @@ struct HostSession::Impl {
       if (it == peers_.end() || !it->second) {
         return;
       }
+      const std::string previous = it->second->state;
       it->second->state = SessionStateName(state);
       RecomputeSessionStateLocked();
+      if (previous != it->second->state) {
+        if (state == neortc::SessionState::Connected) {
+          observability::Info("hostd", "rtc.peer_connected",
+                              "WebRTC peer connected",
+                              {{"participant_id", controller}});
+        } else if (state == neortc::SessionState::Failed ||
+                   state == neortc::SessionState::Disconnected) {
+          observability::Warn("hostd", "rtc.peer_state_changed",
+                              "WebRTC peer connection lost",
+                              {{"participant_id", controller},
+                               {"state", it->second->state}});
+        }
+      }
     }
     Notify();
   }
 
   void SetSessionError(std::string message) {
+    observability::Error("hostd", "session.error", "Session error",
+                         {{"error", message}});
     {
       std::lock_guard<std::mutex> lock(mutex);
       error = std::move(message);
@@ -1009,6 +1177,8 @@ struct HostSession::Impl {
           capture_error = "Screen Recording permission is required";
         }
       }
+      observability::Warn("hostd", "capture.permission_denied",
+                          "Screen Recording permission is required");
       Notify();
       return;
     }
@@ -1021,6 +1191,9 @@ struct HostSession::Impl {
         capture_state = "failed";
         capture_error = capturer_result.error().message;
       }
+      observability::Error("hostd", "capture.create_failed",
+                           "Failed to create screen capturer",
+                           {{"error", capturer_result.error().message}});
       Notify();
       return;
     }
@@ -1031,6 +1204,11 @@ struct HostSession::Impl {
     capture_config.max_height = max_height;
     capture_config.max_fps = 30;
     capture_config.pixel_format = platform::ScreenFrameFormat::Nv12;
+    observability::Info("hostd", "capture.starting", "Starting screen capture",
+                        {{"max_width", capture_config.max_width},
+                         {"max_height", capture_config.max_height},
+                         {"max_fps", capture_config.max_fps},
+                         {"format", "nv12"}});
     auto started = capturer->Start(
         capture_config,
         [this](const platform::ScreenFrame& frame) {
@@ -1042,6 +1220,8 @@ struct HostSession::Impl {
             capture_state = "failed";
             capture_error = err.message;
           }
+          observability::Error("hostd", "capture.error", "Screen capture error",
+                               {{"error", err.message}});
           Notify();
         });
     if (!started) {
@@ -1054,6 +1234,9 @@ struct HostSession::Impl {
                 : "failed";
         capture_error = started.error().message;
       }
+      observability::Error("hostd", "capture.start_failed",
+                           "Failed to start screen capture",
+                           {{"error", started.error().message}});
       Notify();
       return;
     }
@@ -1067,6 +1250,7 @@ struct HostSession::Impl {
       capture_state = "running";
       capture_error.clear();
     }
+    observability::Info("hostd", "capture.started", "Screen capture running");
     Notify();
   }
 
@@ -1076,6 +1260,31 @@ struct HostSession::Impl {
       std::lock_guard<std::mutex> lock(mutex);
       if (!running) {
         return;
+      }
+      if (metrics_->detailed_enabled()) {
+        const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now()
+                                    .time_since_epoch())
+                                .count();
+        const auto frame_ts_us = frame.timestamp.count();
+        if (frame_ts_us > 0 && now_us >= frame_ts_us) {
+          const double callback_ms =
+              static_cast<double>(now_us - frame_ts_us) / 1000.0;
+          metrics_->ObserveLatency("capture.callback_latency_ms",
+                                   callback_ms);
+          metrics_->ObserveLatency("latency.capture_to_submit_ms",
+                                   callback_ms);
+        }
+        if (frame_ts_us > 0 && last_frame_timestamp_us_ != 0 &&
+            frame_ts_us >= last_frame_timestamp_us_) {
+          metrics_->ObserveLatency(
+              "capture.frame_interval_ms",
+              static_cast<double>(frame_ts_us - last_frame_timestamp_us_) /
+                  1000.0);
+        }
+        if (frame_ts_us > 0) {
+          last_frame_timestamp_us_ = static_cast<std::uint64_t>(frame_ts_us);
+        }
       }
       for (const auto& [id, peer] : peers_) {
         (void)id;
@@ -1134,6 +1343,12 @@ struct HostSession::Impl {
         if (domain->RequestControl(peer_id, now)) {
           notify = true;
           request_host_permissions = true;
+          metrics_->IncrementCounter("lease.requests");
+          lease_pending_since_ = now;
+          observability::Info("hostd", "lease.requested",
+                              "Control requested",
+                              {{"requester", peer_id},
+                               {"session_id", session_id}});
         } else {
           const auto lease = domain->Lease();
           if (lease.state != core::ControlLeaseState::Idle) {
@@ -1149,6 +1364,19 @@ struct HostSession::Impl {
           if (injector_) {
             injector_->ReleaseAll();
           }
+          metrics_->IncrementCounter("lease.releases");
+          if (lease_granted_since_.time_since_epoch().count() != 0) {
+            metrics_->ObserveLatency(
+                "lease.hold_ms",
+                std::chrono::duration<double, std::milli>(
+                    now - lease_granted_since_)
+                    .count());
+            lease_granted_since_ = {};
+          }
+          observability::Info("hostd", "lease.released",
+                              "Control released",
+                              {{"holder", peer_id},
+                               {"session_id", session_id}});
           notify = true;
         }
       } else if (decoded->type == protocol::kTypeLeaseRenew) {
@@ -1177,6 +1405,10 @@ struct HostSession::Impl {
               (void)peer;
               SendVideoConfigToPeerLocked(id, video_mode_);
             }
+            observability::Info("hostd", "video.mode_changed",
+                                "Video resolution mode changed",
+                                {{"mode", video_mode_},
+                                 {"session_id", session_id}});
             notify = true;
           }
         }
@@ -1203,6 +1435,7 @@ struct HostSession::Impl {
     if (!decoded) {
       return;
     }
+    metrics_->IncrementCounter("input.events_received");
     std::shared_ptr<platform::InputInjector> injector;
     bool notify = false;
     {
@@ -1212,6 +1445,7 @@ struct HostSession::Impl {
       }
       const auto now = std::chrono::steady_clock::now();
       if (!domain->CanSendInput(peer_id, now)) {
+        metrics_->IncrementCounter("input.rejected_no_lease");
         const auto before = domain->Lease();
         if (domain->ExpireLeaseIfDue(now)) {
           SendLeaseRevokeLocked(before.holder, domain->Lease().epoch,
@@ -1219,6 +1453,7 @@ struct HostSession::Impl {
           if (injector_) {
             injector_->ReleaseAll();
           }
+          metrics_->IncrementCounter("lease.expired");
           notify = true;
         }
       } else {
@@ -1232,31 +1467,61 @@ struct HostSession::Impl {
       return;
     }
     const auto& event = *decoded;
+    const auto inject_start = std::chrono::steady_clock::now();
+    bool injected = false;
+    std::string inject_error;
     switch (event.type) {
-      case protocol::InputEventType::MouseMove:
-        (void)injector->InjectMouseMove(event.x, event.y, event.modifiers,
-                                        event.buttons);
+      case protocol::InputEventType::MouseMove: {
+        auto result = injector->InjectMouseMove(event.x, event.y,
+                                                event.modifiers, event.buttons);
+        injected = static_cast<bool>(result);
+        if (!result) inject_error = result.error().message;
         break;
+      }
       case protocol::InputEventType::MouseButtonDown:
-      case protocol::InputEventType::MouseButtonUp:
-        (void)injector->InjectMouseButton(
+      case protocol::InputEventType::MouseButtonUp: {
+        auto result = injector->InjectMouseButton(
             event.type == protocol::InputEventType::MouseButtonDown,
             static_cast<platform::MouseButton>(
                 static_cast<std::uint8_t>(event.button)),
             event.x, event.y, event.modifiers, event.buttons);
+        injected = static_cast<bool>(result);
+        if (!result) inject_error = result.error().message;
         break;
-      case protocol::InputEventType::MouseWheel:
-        (void)injector->InjectMouseWheel(event.wheel_delta_x,
-                                         event.wheel_delta_y, event.x, event.y,
-                                         event.modifiers, event.buttons);
+      }
+      case protocol::InputEventType::MouseWheel: {
+        auto result = injector->InjectMouseWheel(
+            event.wheel_delta_x, event.wheel_delta_y, event.x, event.y,
+            event.modifiers, event.buttons);
+        injected = static_cast<bool>(result);
+        if (!result) inject_error = result.error().message;
         break;
+      }
       case protocol::InputEventType::KeyDown:
-      case protocol::InputEventType::KeyUp:
-        (void)injector->InjectKey(
+      case protocol::InputEventType::KeyUp: {
+        auto result = injector->InjectKey(
             event.type == protocol::InputEventType::KeyDown, event.key_code,
             event.text_codepoint, event.modifiers);
+        injected = static_cast<bool>(result);
+        if (!result) inject_error = result.error().message;
         break;
+      }
     }
+    const double inject_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - inject_start)
+            .count();
+    if (injected) {
+      metrics_->IncrementCounter("input.events_injected");
+    } else {
+      metrics_->IncrementCounter("input.injection_failures");
+      observability::Warn("hostd", "input.injection_failed",
+                          "Input injection failed",
+                          {{"peer_id", peer_id},
+                           {"event_type", static_cast<int>(event.type)},
+                           {"error", inject_error}});
+    }
+    metrics_->ObserveLatency("input.inject_latency_ms", inject_ms);
   }
 
   void RefreshInputState() {
@@ -1278,6 +1543,195 @@ struct HostSession::Impl {
                    platform::HasInputInjectionPermission())
                       ? "ready"
                       : "permission_denied";
+  }
+
+  void SetDiagnosticsEnabled(bool enabled) {
+    const bool active = metrics_->SetDetailedEnabled(enabled);
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      last_capture_sample_time_ = {};
+      last_capture_sample_frames_ = 0;
+      last_frame_timestamp_us_ = 0;
+    }
+    observability::Info("hostd",
+                        active ? "diagnostics.started" : "diagnostics.stopped",
+                        active ? "Detailed diagnostics recording started"
+                               : "Detailed diagnostics recording stopped",
+                        {{"session_id", session_id}});
+    Notify();
+  }
+
+  void SampleDiagnostics() {
+    if (!metrics_->detailed_enabled()) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!capturer_) {
+        return;
+      }
+      const auto stats = capturer_->Stats();
+      const auto now = std::chrono::steady_clock::now();
+      if (last_capture_sample_time_.time_since_epoch().count() != 0) {
+        const double elapsed =
+            std::chrono::duration<double>(now - last_capture_sample_time_)
+                .count();
+        if (elapsed > 0.0 && stats.captured_frames >= last_capture_sample_frames_) {
+          const double fps =
+              static_cast<double>(stats.captured_frames -
+                                  last_capture_sample_frames_) /
+              elapsed;
+          metrics_->SetGauge("capture.fps", fps);
+        }
+      }
+      last_capture_sample_time_ = now;
+      last_capture_sample_frames_ = stats.captured_frames;
+    }
+    std::vector<std::pair<std::string, std::shared_ptr<neortc::Session>>>
+        sessions;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      for (const auto& [id, peer] : peers_) {
+        if (peer && peer->session) {
+          sessions.emplace_back(id, peer->session);
+        }
+      }
+    }
+    auto metrics = metrics_;
+    for (const auto& [peer_id, session] : sessions) {
+      session->GetStats([metrics, peer_id](neortc::Result<neortc::Stats> result) {
+        if (!result) {
+          return;
+        }
+        (void)peer_id;
+        if (result->video_sender.has_value()) {
+          const auto& sender = *result->video_sender;
+          metrics->SetGauge("webrtc.rtt_ms", sender.rtt_ms);
+          metrics->SetGauge("webrtc.packet_loss_percent",
+                            sender.packet_loss_percent);
+          metrics->SetGauge("webrtc.send_bitrate_kbps", sender.bitrate_kbps);
+          metrics->SetGauge("webrtc.available_send_bitrate_kbps",
+                            sender.available_send_bitrate_kbps);
+          metrics->SetCounter("webrtc.packets_sent",
+                              static_cast<std::int64_t>(sender.packets_sent));
+          metrics->SetCounter("webrtc.nack_count",
+                              static_cast<std::int64_t>(sender.nack_count));
+          metrics->SetCounter("webrtc.pli_count",
+                              static_cast<std::int64_t>(sender.pli_count));
+          metrics->SetGauge("encode.fps", sender.fps);
+          metrics->SetGauge("encode.bitrate_kbps", sender.bitrate_kbps);
+          metrics->SetGauge("encode.target_bitrate_kbps",
+                            sender.target_bitrate_kbps);
+          metrics->SetCounter("encode.frames_encoded",
+                              static_cast<std::int64_t>(sender.frames_encoded));
+          metrics->SetCounter("encode.key_frames",
+                              static_cast<std::int64_t>(
+                                  sender.key_frames_encoded));
+          metrics->SetGauge("encode.frame_width", sender.frame_width);
+          metrics->SetGauge("encode.frame_height", sender.frame_height);
+        }
+        if (result->video_receiver.has_value()) {
+          const auto& receiver = *result->video_receiver;
+          metrics->SetGauge("webrtc.jitter_ms", receiver.jitter_ms);
+        }
+      });
+    }
+  }
+
+  nlohmann::json DiagnosticsSnapshot() const {
+    std::unique_lock<std::mutex> lock(mutex);
+    // Snapshot always-on state and refresh derived always-on counters/gauges.
+    metrics_->SetGauge("session.participants",
+                       static_cast<double>(peers_.size()));
+    if (capturer_) {
+      const auto stats = capturer_->Stats();
+      metrics_->SetCounter("capture.captured_frames",
+                           static_cast<std::int64_t>(stats.captured_frames));
+      metrics_->SetCounter("capture.delivered_frames",
+                           static_cast<std::int64_t>(stats.delivered_frames));
+      metrics_->SetCounter("capture.dropped_frames",
+                           static_cast<std::int64_t>(stats.dropped_frames));
+      metrics_->SetGauge("capture.width", stats.width);
+      metrics_->SetGauge("capture.height", stats.height);
+    }
+    std::uint64_t submitted = 0;
+    std::uint64_t pushed = 0;
+    std::uint64_t replaced = 0;
+    std::uint64_t dropped = 0;
+    std::uint64_t encode_frames = 0;
+    for (const auto& [id, peer] : peers_) {
+      (void)id;
+      if (peer && peer->scheduler) {
+        const auto s = peer->scheduler->stats();
+        submitted += s.submitted_frames;
+        pushed += s.pushed_frames;
+        replaced += s.replaced_frames;
+        dropped += s.dropped_frames;
+      }
+    }
+    metrics_->SetCounter("scheduler.submitted",
+                         static_cast<std::int64_t>(submitted));
+    metrics_->SetCounter("scheduler.pushed",
+                         static_cast<std::int64_t>(pushed));
+    metrics_->SetCounter("scheduler.replaced",
+                         static_cast<std::int64_t>(replaced));
+    metrics_->SetCounter("scheduler.dropped",
+                         static_cast<std::int64_t>(dropped));
+    metrics_->SetCounter("encode.frames_submitted",
+                         static_cast<std::int64_t>(encode_frames));
+    std::string lease_state = "idle";
+    std::string lease_holder;
+    std::string pending_requester;
+    std::uint64_t lease_epoch = 0;
+    if (domain) {
+      const auto lease = domain->Lease();
+      lease_epoch = lease.epoch;
+      switch (lease.state) {
+        case core::ControlLeaseState::Idle:
+          lease_state = "idle";
+          break;
+        case core::ControlLeaseState::Pending:
+          lease_state = "pending";
+          pending_requester = lease.requester;
+          break;
+        case core::ControlLeaseState::Granted:
+          lease_state = "granted";
+          lease_holder = lease.holder;
+          break;
+      }
+    }
+    nlohmann::json state = {
+        {"session_id", session_id},
+        {"session_state", session_state},
+        {"participants", peers_.size()},
+        {"input_state", input_state},
+        {"capture_state", capture_state},
+        {"lease_state", lease_state},
+        {"lease_holder", lease_holder},
+        {"pending_requester", pending_requester},
+        {"lease_epoch", lease_epoch},
+        {"error", error},
+        {"permissions",
+         {{"screen_capture",
+           (options.create_capturer || platform::HasScreenCapturePermission())
+               ? "granted"
+               : "denied"},
+          {"input_injection",
+           (options.create_injector || platform::HasInputInjectionPermission())
+               ? "granted"
+               : "denied"}}},
+    };
+    const nlohmann::json metrics_snapshot = metrics_->Snapshot();
+    lock.unlock();
+    return nlohmann::json{
+        {"schema_version", 1},
+        {"role", "host"},
+        {"recording", metrics_snapshot.value("detailed_enabled", false)},
+        {"recording_started_at_ms",
+         metrics_snapshot.value("recording_started_at_ms", 0LL)},
+        {"state", std::move(state)},
+        {"metrics", metrics_snapshot},
+    };
   }
 
   void SendControlEnvelopeLocked(const std::string& peer_id,
@@ -1370,6 +1824,14 @@ struct HostSession::Impl {
   std::map<std::string, std::shared_ptr<Peer>> peers_;
   std::unique_ptr<platform::ScreenCapturer> capturer_;
   std::shared_ptr<platform::InputInjector> injector_;
+  observability::NeoRtcLoggerAdapter rtc_logger_;
+  std::shared_ptr<observability::MetricsRegistry> metrics_ =
+      std::make_shared<observability::MetricsRegistry>();
+  std::chrono::steady_clock::time_point last_capture_sample_time_{};
+  std::uint64_t last_capture_sample_frames_ = 0;
+  std::uint64_t last_frame_timestamp_us_ = 0;
+  std::chrono::steady_clock::time_point lease_pending_since_{};
+  std::chrono::steady_clock::time_point lease_granted_since_{};
 
   std::atomic<bool> timer_stop_{false};
   std::mutex timer_mutex;
@@ -1400,5 +1862,13 @@ ipc::Result<void> HostSession::Revoke() { return impl_->Revoke(); }
 nlohmann::json HostSession::Snapshot() const { return impl_->Snapshot(); }
 
 void HostSession::RefreshPermissions() { impl_->RefreshPermissions(); }
+
+void HostSession::SetDiagnosticsEnabled(bool enabled) {
+  impl_->SetDiagnosticsEnabled(enabled);
+}
+
+nlohmann::json HostSession::DiagnosticsSnapshot() const {
+  return impl_->DiagnosticsSnapshot();
+}
 
 }  // namespace neodesk::hostd

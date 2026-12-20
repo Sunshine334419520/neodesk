@@ -20,7 +20,8 @@ namespace neortc::detail {
 // Not part of the public API.
 struct VideoFrameAccess {
   static VideoFrame Wrap(
-      std::shared_ptr<const internal::VideoFrameBuffer> buffer);
+      std::shared_ptr<const internal::VideoFrameBuffer> buffer,
+      VideoFrameTiming timing = {});
   static std::shared_ptr<const internal::VideoFrameBuffer> Unwrap(
       const VideoFrame& frame) noexcept;
 };

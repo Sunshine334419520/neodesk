@@ -82,6 +82,9 @@ struct CapturedInputEvent {
   };
 
   Type type = Type::MouseMove;
+  // Optional OS event timestamp in microseconds on a monotonic clock; 0 when
+  // unavailable (callers fall back to receipt time).
+  std::uint64_t timestamp_us = 0;
   // Coordinates in points relative to the window content view top-left.
   double window_x = 0.0;
   double window_y = 0.0;

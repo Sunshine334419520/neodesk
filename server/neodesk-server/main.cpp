@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 
+#include "observability/logging.h"
 #include "server/neodesk-server/signaling_server.h"
 
 namespace {
@@ -23,6 +24,11 @@ void PrintUsage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  neodesk::observability::LoggingOptions logging;
+  logging.process_name = "neodesk-server";
+  logging.log_dir = neodesk::observability::DefaultLogDirectory("neodesk-server");
+  logging.console = true;
+  neodesk::observability::InitializeLogging(logging);
   neodesk::server::SignalingServerOptions options;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
@@ -60,10 +66,16 @@ int main(int argc, char** argv) {
   std::printf("neodesk-server: listening on %s:%u (http + ws /ws)\n",
               options.host.c_str(), static_cast<unsigned>(server->port()));
   std::fflush(stdout);
+  neodesk::observability::Info(
+      "server", "server.started", "Signaling server started",
+      {{"host", options.host}, {"port", server->port()}});
   while (!g_stop_requested.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds{50});
   }
   server->Stop();
   std::printf("neodesk-server: stopped\n");
+  neodesk::observability::Info("server", "server.stopped",
+                               "Signaling server stopped");
+  neodesk::observability::ShutdownLogging();
   return 0;
 }

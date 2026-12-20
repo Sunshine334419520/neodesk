@@ -77,6 +77,8 @@ class HostdService {
   ipc::JsonResult HandleDeny(const nlohmann::json& params);
   ipc::JsonResult HandleRevoke(const nlohmann::json& params);
   ipc::JsonResult HandleRequestPermission(const nlohmann::json& params);
+  ipc::JsonResult HandleDiagnosticsSetEnabled(const nlohmann::json& params);
+  ipc::JsonResult HandleDiagnosticsSnapshot(const nlohmann::json& params);
   void OnHostSessionChanged();
 
   Options options_;

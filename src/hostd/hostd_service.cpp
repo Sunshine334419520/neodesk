@@ -19,6 +19,10 @@ constexpr std::string_view kMethodApprove = "host.session.approve";
 constexpr std::string_view kMethodDeny = "host.session.deny";
 constexpr std::string_view kMethodRevoke = "host.session.revoke";
 constexpr std::string_view kMethodRequestPermission = "host.request_permission";
+constexpr std::string_view kMethodDiagnosticsSetEnabled =
+    "host.diagnostics.set_enabled";
+constexpr std::string_view kMethodDiagnosticsSnapshot =
+    "host.diagnostics.snapshot";
 constexpr std::string_view kEventStateChanged = "host.state_changed";
 
 std::string_view LeaseStateName(ControlLeaseState state) {
@@ -108,6 +112,16 @@ void HostdService::RegisterHandlers() {
       std::string(kMethodRequestPermission),
       [this](const nlohmann::json& params) {
         return HandleRequestPermission(params);
+      });
+  server_->RegisterMethod(
+      std::string(kMethodDiagnosticsSetEnabled),
+      [this](const nlohmann::json& params) {
+        return HandleDiagnosticsSetEnabled(params);
+      });
+  server_->RegisterMethod(
+      std::string(kMethodDiagnosticsSnapshot),
+      [this](const nlohmann::json& params) {
+        return HandleDiagnosticsSnapshot(params);
       });
   server_->SetClientConnectedHandler(
       [this](std::shared_ptr<ipc::RpcPeer> peer) {
@@ -591,6 +605,64 @@ ipc::JsonResult HostdService::HandleRequestPermission(
   }
   BroadcastState(state);
   return state;
+}
+
+ipc::JsonResult HostdService::HandleDiagnosticsSetEnabled(
+    const nlohmann::json& params) {
+  if (!params.is_object() || !params.contains("enabled") ||
+      !params["enabled"].is_boolean()) {
+    return ipc::Error{ipc::ErrorCode::InvalidArgument,
+                      "params.enabled must be a boolean"};
+  }
+  const bool enabled = params["enabled"].get<bool>();
+#if NEODESK_HOSTD_HAVE_RTC
+  {
+    std::shared_ptr<HostSession> real_session;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      real_session = real_session_;
+    }
+    if (real_session) {
+      real_session->SetDiagnosticsEnabled(enabled);
+      return real_session->DiagnosticsSnapshot();
+    }
+  }
+#endif
+  return HandleDiagnosticsSnapshot(params);
+}
+
+ipc::JsonResult HostdService::HandleDiagnosticsSnapshot(
+    const nlohmann::json&) {
+#if NEODESK_HOSTD_HAVE_RTC
+  {
+    std::shared_ptr<HostSession> real_session;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      real_session = real_session_;
+    }
+    if (real_session) {
+      return real_session->DiagnosticsSnapshot();
+    }
+  }
+#endif
+  nlohmann::json state;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state = BuildStateLocked(std::chrono::steady_clock::now());
+  }
+  return nlohmann::json{
+      {"schema_version", 1},
+      {"role", "host"},
+      {"recording", false},
+      {"recording_started_at_ms", 0},
+      {"state", std::move(state)},
+      {"metrics",
+       {{"detailed_enabled", false},
+        {"recording_started_at_ms", 0},
+        {"counters", nlohmann::json::object()},
+        {"gauges", nlohmann::json::object()},
+        {"latencies", nlohmann::json::object()}}},
+  };
 }
 
 void HostdService::OnHostSessionChanged() {

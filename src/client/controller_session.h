@@ -41,6 +41,11 @@ class ControllerSession {
   // Requests remote capture resolution mode: "auto" | "1080p" | "720p" | "480p".
   signaling::Result<void> SetVideoResolution(const std::string& mode);
 
+  // Diagnostics recording toggle and snapshot.
+  void SetDiagnosticsEnabled(bool enabled);
+  void RecordInputLatency(double capture_to_send_ms);
+  nlohmann::json DiagnosticsSnapshot() const;
+
   // JSON state for UI: session_state, control_state, control_ready, ...
   nlohmann::json Snapshot() const;
 

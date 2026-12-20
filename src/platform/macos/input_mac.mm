@@ -365,6 +365,11 @@ class MacInputCapture final : public InputCapture {
       const double x = location.x - bounds.origin.x;
       const double y_top = bounds.size.height - (location.y - bounds.origin.y);
       CapturedInputEvent captured;
+      const double event_seconds = event.timestamp;
+      if (event_seconds > 0.0) {
+        captured.timestamp_us = static_cast<std::uint64_t>(
+            std::llround(event_seconds * 1000000.0));
+      }
       captured.window_x = std::max(0.0, std::min(static_cast<double>(bounds.size.width), x));
       captured.window_y = std::max(0.0, std::min(static_cast<double>(bounds.size.height), y_top));
       captured.window_width = bounds.size.width;

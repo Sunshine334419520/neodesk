@@ -103,6 +103,8 @@ class SessionCore final
   void TransitionState(SessionState next);
   void EmitError(Error error);
   void EmitOnDispatcher(std::function<void(SessionCore&)> task);
+  void LogRtc(LogLevel level, std::string_view category,
+              std::string_view message) const;
   webrtc::Thread* SignalingThread() const;
   template <typename Fn>
   auto RunOnSignaling(Fn&& fn) -> decltype(fn()) {

@@ -23,6 +23,15 @@ namespace detail {
 struct VideoFrameAccess;
 }
 
+// Per-frame timing metadata captured on the receiving device, expressed in
+// local steady-clock microseconds. Zero means unavailable.
+struct VideoFrameTiming {
+  std::int64_t capture_timestamp_us = 0;
+  std::int64_t receive_timestamp_us = 0;
+  std::int64_t decode_start_us = 0;
+  std::int64_t decode_finish_us = 0;
+};
+
 class VideoFrame;
 
 // Opaque platform-native frame description used to wrap GPU buffers (for
@@ -74,6 +83,9 @@ class VideoFrame {
   PixelFormat format() const noexcept;
   MemoryType memory_type() const noexcept;
   std::chrono::microseconds timestamp() const noexcept;
+  // Receiver-side timing metadata (empty/zero for locally produced frames
+  // unless explicitly populated).
+  VideoFrameTiming timing() const noexcept;
 
   // CPU plane access. Precondition: memory_type() == Cpu and index < plane_count.
   // CPU planes are stored tightly packed (stride == row bytes).

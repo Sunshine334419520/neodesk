@@ -1,5 +1,6 @@
 #include "hostd/frame_scheduler.h"
 
+#include <chrono>
 #include <utility>
 
 namespace neodesk::hostd {
@@ -35,6 +36,11 @@ void FrameScheduler::SetPublisher(
   cv_.notify_all();
 }
 
+void FrameScheduler::SetLatencyObserver(std::function<void(double)> observer) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  latency_observer_ = std::move(observer);
+}
+
 void FrameScheduler::Submit(neortc::VideoFrame frame) {
   submitted_.fetch_add(1, std::memory_order_relaxed);
   {
@@ -47,6 +53,7 @@ void FrameScheduler::Submit(neortc::VideoFrame frame) {
       replaced_.fetch_add(1, std::memory_order_relaxed);
     }
     latest_frame_ = std::move(frame);
+    latest_submit_time_ = std::chrono::steady_clock::now();
   }
   cv_.notify_one();
 }
@@ -64,6 +71,8 @@ void FrameScheduler::WorkerLoop() {
   for (;;) {
     std::optional<neortc::VideoFrame> frame;
     std::shared_ptr<neortc::VideoPublisher> publisher;
+    std::chrono::steady_clock::time_point submit_time;
+    std::function<void(double)> latency_observer;
     {
       std::unique_lock<std::mutex> lock(mutex_);
       cv_.wait(lock, [this] {
@@ -74,10 +83,20 @@ void FrameScheduler::WorkerLoop() {
       }
       frame = std::move(latest_frame_);
       latest_frame_.reset();
+      submit_time = latest_submit_time_;
+      latest_submit_time_ = {};
       publisher = publisher_;
+      latency_observer = latency_observer_;
     }
     if (!frame || !publisher) {
       continue;
+    }
+    if (latency_observer && submit_time.time_since_epoch().count() != 0) {
+      const double latency_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - submit_time)
+              .count();
+      latency_observer(latency_ms);
     }
     const auto result = publisher->PushFrame(std::move(*frame));
     if (result == neortc::VideoPublisher::PushResult::Accepted) {

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,6 +19,8 @@
 #include "ipc/client.h"
 #include "main_window.h"
 #include "platform/input.h"
+#include "observability/logging.h"
+#include "observability/metrics.h"
 #include "platform/video_surface.h"
 
 #if NEODESK_CLIENT_HAVE_RTC
@@ -254,6 +257,487 @@ void ApplySettingsJson(SettingsWindow& window, const nlohmann::json& state) {
   window.set_diag_error(slint::SharedString(error));
 }
 
+std::int64_t JsonInt64(const nlohmann::json& object, const char* key) {
+  if (!object.is_object() || !object.contains(key)) {
+    return 0;
+  }
+  const auto& value = object[key];
+  if (value.is_number_unsigned()) {
+    return static_cast<std::int64_t>(value.get<std::uint64_t>());
+  }
+  if (value.is_number_integer()) {
+    return value.get<std::int64_t>();
+  }
+  return 0;
+}
+
+std::string FormatClockFromEpochMs(std::int64_t epoch_ms) {
+  if (epoch_ms <= 0) {
+    return "—";
+  }
+  const std::time_t seconds = static_cast<std::time_t>(epoch_ms / 1000);
+  std::tm tm{};
+#if defined(_WIN32)
+  localtime_s(&tm, &seconds);
+#else
+  localtime_r(&seconds, &tm);
+#endif
+  char buffer[32];
+  std::strftime(buffer, sizeof(buffer), "%H:%M:%S", &tm);
+  return buffer;
+}
+
+std::string FormatNowClock() {
+  const auto now = std::chrono::system_clock::now();
+  const std::int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              now.time_since_epoch())
+                              .count();
+  return FormatClockFromEpochMs(ms);
+}
+
+std::string FormatMetricNumber(double value, int precision = 1) {
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%.*f", precision, value);
+  return buffer;
+}
+
+class MetricsLookup {
+ public:
+  MetricsLookup(const nlohmann::json& primary,
+                const nlohmann::json* secondary = nullptr)
+      : primary_(primary), secondary_(secondary) {}
+
+  std::optional<double> Counter(const char* name) const {
+    return Lookup("counters", name);
+  }
+  std::optional<double> Gauge(const char* name) const {
+    return Lookup("gauges", name);
+  }
+  std::optional<double> P95(const char* name) const {
+    for (const auto* source : Sources()) {
+      if (!source || !source->is_object()) {
+        continue;
+      }
+      const auto latencies = source->find("latencies");
+      if (latencies == source->end() || !latencies->is_object()) {
+        continue;
+      }
+      const auto item = latencies->find(name);
+      if (item == latencies->end() || !item->is_object()) {
+        continue;
+      }
+      const auto p95 = item->find("p95");
+      if (p95 != item->end() && p95->is_number()) {
+        return p95->get<double>();
+      }
+    }
+    return std::nullopt;
+  }
+  double CounterOr(const char* name, double fallback = 0.0) const {
+    const auto value = Counter(name);
+    return value ? *value : fallback;
+  }
+
+ private:
+  std::vector<const nlohmann::json*> Sources() const {
+    std::vector<const nlohmann::json*> sources{&primary_};
+    if (secondary_) {
+      sources.push_back(secondary_);
+    }
+    return sources;
+  }
+  std::optional<double> Lookup(const char* section, const char* name) const {
+    for (const auto* source : Sources()) {
+      if (!source || !source->is_object()) {
+        continue;
+      }
+      const auto it = source->find(section);
+      if (it == source->end() || !it->is_object()) {
+        continue;
+      }
+      const auto value = it->find(name);
+      if (value != it->end() && value->is_number()) {
+        return value->get<double>();
+      }
+    }
+    return std::nullopt;
+  }
+
+  const nlohmann::json& primary_;
+  const nlohmann::json* secondary_ = nullptr;
+};
+
+std::string FormatLatencyPart(const MetricsLookup& metrics, const char* name,
+                              const char* label) {
+  const auto p95 = metrics.P95(name);
+  if (!p95) {
+    return {};
+  }
+  return std::string(label) + " p95 " + FormatMetricNumber(*p95) + " ms";
+}
+
+std::string JoinParts(const std::vector<std::string>& parts) {
+  std::string out;
+  for (const auto& part : parts) {
+    if (part.empty()) {
+      continue;
+    }
+    if (!out.empty()) {
+      out += " · ";
+    }
+    out += part;
+  }
+  return out.empty() ? "—" : out;
+}
+
+void ApplyHostDiagnostics(DiagnosticsWindow& window,
+                          const nlohmann::json& snapshot) {
+  const nlohmann::json metrics =
+      snapshot.value("metrics", nlohmann::json::object());
+  const nlohmann::json state =
+      snapshot.value("state", nlohmann::json::object());
+  const MetricsLookup lookup(metrics);
+  window.set_is_host(true);
+  window.set_recording(snapshot.value("recording", false));
+  window.set_recording_since(slint::SharedString(FormatClockFromEpochMs(
+      JsonInt64(snapshot, "recording_started_at_ms"))));
+  window.set_updated_at(slint::SharedString(FormatNowClock()));
+  window.set_error_message(
+      slint::SharedString(state.value("error", "")));
+
+  std::string session =
+      state.value("session_state", "idle") + " · " +
+      std::to_string(JsonInt64(state, "participants")) + " participant(s)";
+  const std::string input_state = state.value("input_state", "disabled");
+  if (input_state != "disabled") {
+    session += " · input " + input_state;
+  }
+  window.set_host_session(slint::SharedString(session));
+
+  const auto permissions = state.value("permissions", nlohmann::json::object());
+  window.set_host_permissions(slint::SharedString(
+      "screen: " + permissions.value("screen_capture", "unknown") +
+      " · input: " + permissions.value("input_injection", "unknown")));
+
+  {
+    std::vector<std::string> parts;
+    parts.push_back(state.value("capture_state", "disabled"));
+    const auto width = lookup.Gauge("capture.width");
+    const auto height = lookup.Gauge("capture.height");
+    if (width && height && *width > 0 && *height > 0) {
+      parts.push_back(FormatMetricNumber(*width, 0) + "×" +
+                      FormatMetricNumber(*height, 0));
+    }
+    if (const auto fps = lookup.Gauge("capture.fps")) {
+      parts.push_back(FormatMetricNumber(*fps) + " fps");
+    }
+    parts.push_back("captured " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("capture.captured_frames"), 0) +
+                    " / delivered " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("capture.delivered_frames"), 0) +
+                    " / dropped " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("capture.dropped_frames"), 0));
+    window.set_host_capture(slint::SharedString(JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    parts.push_back("pushed " +
+                    FormatMetricNumber(lookup.CounterOr("scheduler.pushed"), 0));
+    parts.push_back("replaced " +
+                    FormatMetricNumber(lookup.CounterOr("scheduler.replaced"), 0));
+    parts.push_back("dropped " +
+                    FormatMetricNumber(lookup.CounterOr("scheduler.dropped"), 0));
+    parts.push_back(
+        FormatLatencyPart(lookup, "scheduler.latency_ms", "wait"));
+    window.set_host_scheduler(slint::SharedString(JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    if (const auto fps = lookup.Gauge("encode.fps")) {
+      parts.push_back(FormatMetricNumber(*fps) + " fps");
+    }
+    if (const auto bitrate = lookup.Gauge("encode.bitrate_kbps")) {
+      parts.push_back(FormatMetricNumber(*bitrate, 0) + " kbps");
+    }
+    if (lookup.Counter("encode.frames_encoded")) {
+      parts.push_back("encoded " +
+                      FormatMetricNumber(
+                          lookup.CounterOr("encode.frames_encoded"), 0) +
+                      " / key " +
+                      FormatMetricNumber(
+                          lookup.CounterOr("encode.key_frames"), 0));
+    }
+    if (const auto w = lookup.Gauge("encode.frame_width")) {
+      if (const auto h = lookup.Gauge("encode.frame_height")) {
+        if (*w > 0 && *h > 0) {
+          parts.push_back(FormatMetricNumber(*w, 0) + "×" +
+                          FormatMetricNumber(*h, 0));
+        }
+      }
+    }
+    window.set_host_encode(
+        slint::SharedString(parts.empty() ? "—" : JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    if (const auto rtt = lookup.Gauge("webrtc.rtt_ms")) {
+      parts.push_back("RTT " + FormatMetricNumber(*rtt) + " ms");
+    }
+    if (const auto loss = lookup.Gauge("webrtc.packet_loss_percent")) {
+      parts.push_back("loss " + FormatMetricNumber(*loss) + "%");
+    }
+    if (const auto bitrate = lookup.Gauge("webrtc.send_bitrate_kbps")) {
+      parts.push_back("send " + FormatMetricNumber(*bitrate, 0) + " kbps");
+    }
+    if (const auto avail = lookup.Gauge("webrtc.available_send_bitrate_kbps")) {
+      parts.push_back("avail " + FormatMetricNumber(*avail, 0) + " kbps");
+    }
+    if (lookup.Counter("webrtc.nack_count")) {
+      parts.push_back("NACK " +
+                      FormatMetricNumber(
+                          lookup.CounterOr("webrtc.nack_count"), 0));
+    }
+    if (lookup.Counter("webrtc.pli_count")) {
+      parts.push_back("PLI " +
+                      FormatMetricNumber(
+                          lookup.CounterOr("webrtc.pli_count"), 0));
+    }
+    window.set_host_network(
+        slint::SharedString(parts.empty() ? "—" : JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    parts.push_back("received " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("input.events_received"), 0));
+    parts.push_back("injected " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("input.events_injected"), 0));
+    parts.push_back("rejected " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("input.rejected_no_lease"), 0));
+    parts.push_back("failed " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("input.injection_failures"), 0));
+    parts.push_back(
+        FormatLatencyPart(lookup, "input.inject_latency_ms", "inject"));
+    window.set_host_input(slint::SharedString(JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    parts.push_back(state.value("lease_state", "idle"));
+    const std::string holder = state.value("lease_holder", "");
+    if (!holder.empty()) {
+      parts.push_back("holder " + holder);
+    }
+    const std::string requester = state.value("pending_requester", "");
+    if (!requester.empty()) {
+      parts.push_back("requester " + requester);
+    }
+    parts.push_back("req " +
+                    FormatMetricNumber(lookup.CounterOr("lease.requests"), 0) +
+                    " / grant " +
+                    FormatMetricNumber(lookup.CounterOr("lease.grants"), 0) +
+                    " / deny " +
+                    FormatMetricNumber(lookup.CounterOr("lease.denies"), 0) +
+                    " / revoke " +
+                    FormatMetricNumber(lookup.CounterOr("lease.revokes"), 0));
+    if (const auto p95 = lookup.P95("lease.pending_ms")) {
+      parts.push_back("pending p95 " + FormatMetricNumber(*p95) + " ms");
+    }
+    if (const auto p95 = lookup.P95("lease.hold_ms")) {
+      parts.push_back("hold p95 " + FormatMetricNumber(*p95) + " ms");
+    }
+    window.set_host_lease(slint::SharedString(JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    parts.push_back(
+        FormatLatencyPart(lookup, "latency.capture_to_submit_ms", "capture"));
+    parts.push_back(FormatLatencyPart(lookup, "scheduler.latency_ms", "sched"));
+    parts.push_back(
+        FormatLatencyPart(lookup, "input.inject_latency_ms", "inject"));
+    const std::string joined = JoinParts(parts);
+    window.set_host_latency(slint::SharedString(
+        joined == "—"
+            ? "No detailed latency samples yet (recording starts when this "
+              "window opens)"
+            : joined));
+  }
+}
+
+void ApplyControllerDiagnostics(DiagnosticsWindow& window,
+                                const nlohmann::json& session_snapshot,
+                                const nlohmann::json& ui_metrics) {
+  const nlohmann::json session_metrics =
+      session_snapshot.value("metrics", nlohmann::json::object());
+  const nlohmann::json state =
+      session_snapshot.value("state", nlohmann::json::object());
+  const MetricsLookup lookup(session_metrics, &ui_metrics);
+  const bool recording =
+      session_snapshot.value("recording", false) ||
+      ui_metrics.value("detailed_enabled", false);
+  const std::int64_t started =
+      JsonInt64(session_metrics, "recording_started_at_ms") != 0
+          ? JsonInt64(session_metrics, "recording_started_at_ms")
+          : JsonInt64(ui_metrics, "recording_started_at_ms");
+  window.set_is_host(false);
+  window.set_recording(recording);
+  window.set_recording_since(
+      slint::SharedString(FormatClockFromEpochMs(started)));
+  window.set_updated_at(slint::SharedString(FormatNowClock()));
+  window.set_error_message(slint::SharedString(state.value("error", "")));
+
+  window.set_ctrl_session(slint::SharedString(
+      state.value("session_state", "idle") + " · control " +
+      state.value("control_state", "idle") + " · mode " +
+      state.value("video_mode", "auto")));
+
+  {
+    std::vector<std::string> parts;
+    const auto width = lookup.Gauge("video.width");
+    const auto height = lookup.Gauge("video.height");
+    if (width && height && *width > 0 && *height > 0) {
+      parts.push_back(FormatMetricNumber(*width, 0) + "×" +
+                      FormatMetricNumber(*height, 0));
+    }
+    if (const auto fps = lookup.Gauge("video.received_fps")) {
+      parts.push_back("recv " + FormatMetricNumber(*fps) + " fps");
+    }
+    if (const auto fps = lookup.Gauge("video.decoded_fps")) {
+      parts.push_back("decoded " + FormatMetricNumber(*fps) + " fps");
+    }
+    if (const auto bitrate = lookup.Gauge("video.receive_bitrate_kbps")) {
+      parts.push_back(FormatMetricNumber(*bitrate, 0) + " kbps");
+    }
+    window.set_ctrl_video(
+        slint::SharedString(parts.empty() ? "—" : JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    parts.push_back("submitted " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("render.submitted_frames"), 0));
+    parts.push_back("rendered " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("render.rendered_frames"), 0));
+    parts.push_back("dropped " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("render.dropped_frames"), 0));
+    parts.push_back("skipped " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("render.skipped_invisible_frames"), 0));
+    parts.push_back("timeouts " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("render.drawable_timeout_frames"), 0));
+    if (const auto fps = lookup.Gauge("render.fps")) {
+      parts.push_back(FormatMetricNumber(*fps) + " fps");
+    }
+    window.set_ctrl_render(slint::SharedString(JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    if (const auto rtt = lookup.Gauge("network.rtt_ms")) {
+      parts.push_back("RTT " + FormatMetricNumber(*rtt) + " ms");
+    }
+    if (const auto jitter = lookup.Gauge("network.jitter_ms")) {
+      parts.push_back("jitter " + FormatMetricNumber(*jitter) + " ms");
+    }
+    if (const auto loss = lookup.Gauge("network.packet_loss_percent")) {
+      parts.push_back("loss " + FormatMetricNumber(*loss) + "%");
+    }
+    if (const auto bitrate = lookup.Gauge("video.receive_bitrate_kbps")) {
+      parts.push_back("bitrate " + FormatMetricNumber(*bitrate, 0) + " kbps");
+    }
+    window.set_ctrl_network(slint::SharedString(
+        parts.empty() ? "Collecting WebRTC stats..." : JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    parts.push_back("decoded " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("network.frames_decoded"), 0));
+    parts.push_back("dropped " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("network.frames_dropped"), 0));
+    parts.push_back("lost " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("network.packets_lost"), 0));
+    parts.push_back("NACK " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("network.nack_count"), 0));
+    parts.push_back("PLI " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("network.pli_count"), 0));
+    if (const auto decode_time = lookup.Gauge("decode.total_time_ms")) {
+      parts.push_back("total decode " +
+                      FormatMetricNumber(*decode_time) + " ms");
+    }
+    window.set_ctrl_decode(slint::SharedString(JoinParts(parts)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    parts.push_back(
+        FormatLatencyPart(lookup, "latency.end_to_end_ms", "end-to-end"));
+    parts.push_back(FormatLatencyPart(lookup, "latency.render_ms", "render"));
+    const std::string joined = JoinParts(parts);
+    window.set_ctrl_latency(slint::SharedString(
+        joined == "—"
+            ? "No detailed latency samples yet (recording starts when this "
+              "window opens)"
+            : joined));
+  }
+
+  {
+    auto p95_short = [&lookup](const char* name, const char* label) {
+      const auto p95 = lookup.P95(name);
+      if (!p95) {
+        return std::string{};
+      }
+      return std::string(label) + " " + FormatMetricNumber(*p95);
+    };
+    std::vector<std::string> parts;
+    parts.push_back(p95_short("latency.capture_to_receive_ms", "cap→recv"));
+    parts.push_back(p95_short("latency.receive_to_decode_ms", "recv→dec"));
+    parts.push_back(p95_short("latency.decode_ms", "decode"));
+    parts.push_back(p95_short("latency.decode_to_submit_ms", "dec→sub"));
+    parts.push_back(p95_short("latency.render_ms", "render"));
+    const std::string joined = JoinParts(parts);
+    window.set_ctrl_breakdown(slint::SharedString(
+        joined == "—" ? "Waiting for captured frame timing..."
+                      : ("p95 ms · " + joined)));
+  }
+
+  {
+    std::vector<std::string> parts;
+    parts.push_back("captured " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("input.events_captured"), 0));
+    parts.push_back("sent " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("input.events_sent"), 0));
+    parts.push_back("failed " +
+                    FormatMetricNumber(
+                        lookup.CounterOr("input.send_failures"), 0));
+    parts.push_back(
+        FormatLatencyPart(lookup, "input.capture_to_send_ms", "capture→send"));
+    window.set_ctrl_input(slint::SharedString(JoinParts(parts)));
+  }
+}
+
 void UpdateMainSessionSummary(MainWindow& window,
                               const nlohmann::json& snapshot) {
   if (!window.get_session_open()) {
@@ -327,6 +811,7 @@ struct HostUi::Impl {
   bool main_window_configured = false;
   bool capture_permission_requested_ = false;
   int settings_refresh_ticks_ = 0;
+  bool first_frame_logged_ = false;
   std::chrono::steady_clock::time_point last_fps_sample_{};
   std::uint64_t last_fps_frames_ = 0;
 
@@ -338,8 +823,24 @@ struct HostUi::Impl {
     bool configured = false;
   };
 
+  struct DiagnosticsUi {
+    explicit DiagnosticsUi(slint::ComponentHandle<DiagnosticsWindow> win)
+        : window(std::move(win)) {}
+
+    slint::ComponentHandle<DiagnosticsWindow> window;
+    std::shared_ptr<std::atomic<bool>> close_requested =
+        std::make_shared<std::atomic<bool>>(false);
+    std::string role;
+    bool configured = false;
+    int refresh_ticks = 0;
+  };
+
   std::unique_ptr<SessionUi> session_ui;
   std::unique_ptr<SettingsUi> settings_ui;
+  std::unique_ptr<DiagnosticsUi> diagnostics_ui;
+  bool host_diagnostics_request_pending_ = false;
+  std::shared_ptr<observability::MetricsRegistry> controller_ui_metrics_ =
+      std::make_shared<observability::MetricsRegistry>();
   nlohmann::json last_state = nlohmann::json::object();
 
   std::unique_ptr<platform::InputCapture> input_capture;
@@ -383,6 +884,172 @@ struct HostUi::Impl {
 #endif
   }
 
+  void ConfigureDiagnosticsWindowIfNeeded() {
+    if (!diagnostics_ui || diagnostics_ui->configured) {
+      return;
+    }
+#if defined(__APPLE__)
+    if (NeoSlintConfigureWindow(&diagnostics_ui->window->window(), true,
+                                false)) {
+      diagnostics_ui->configured = true;
+    }
+#else
+    diagnostics_ui->configured = true;
+#endif
+  }
+
+  void RequestHostDiagnostics(bool enable) {
+    if (!client || host_diagnostics_request_pending_) {
+      return;
+    }
+    host_diagnostics_request_pending_ = true;
+    const std::string method =
+        enable ? "host.diagnostics.set_enabled" : "host.diagnostics.snapshot";
+    nlohmann::json params = enable ? nlohmann::json{{"enabled", true}}
+                                   : nlohmann::json::object();
+    client->CallAsync(
+        method, std::move(params), options.request_timeout,
+        [this](JsonResult result) {
+          bool ok = static_cast<bool>(result);
+          nlohmann::json snapshot;
+          std::string error;
+          if (ok) {
+            snapshot = std::move(*result);
+          } else {
+            error = result.error().message;
+          }
+          slint::invoke_from_event_loop(
+              [this, ok, snapshot = std::move(snapshot),
+               error = std::move(error)]() mutable {
+                host_diagnostics_request_pending_ = false;
+                if (stopped || !diagnostics_ui ||
+                    diagnostics_ui->role != "host") {
+                  return;
+                }
+                if (ok) {
+                  ApplyHostDiagnostics(*diagnostics_ui->window, snapshot);
+                } else {
+                  diagnostics_ui->window->set_error_message(
+                      slint::SharedString(error));
+                }
+              });
+        });
+  }
+
+  void ApplyControllerDiagnosticsNow() {
+    if (!diagnostics_ui || diagnostics_ui->role != "controller") {
+      return;
+    }
+    nlohmann::json session_snapshot = {
+        {"schema_version", 1},
+        {"role", "controller"},
+        {"recording", false},
+        {"recording_started_at_ms", 0},
+        {"state", nlohmann::json::object()},
+        {"metrics", nlohmann::json::object()},
+    };
+#if NEODESK_CLIENT_HAVE_RTC
+    std::shared_ptr<client::ControllerSession> session;
+    {
+      std::lock_guard<std::mutex> lock(controller_holder->mutex);
+      session = controller_holder->session;
+    }
+    if (session) {
+      session_snapshot = session->DiagnosticsSnapshot();
+    }
+#endif
+    const auto ui_snapshot = controller_ui_metrics_->Snapshot();
+    ApplyControllerDiagnostics(*diagnostics_ui->window, session_snapshot,
+                               ui_snapshot);
+  }
+
+  void CloseDiagnostics() {
+    if (!diagnostics_ui) {
+      return;
+    }
+    const std::string role = diagnostics_ui->role;
+    if (role == "host") {
+      if (client) {
+        client->CallAsync("host.diagnostics.set_enabled",
+                          nlohmann::json{{"enabled", false}},
+                          options.request_timeout,
+                          [](JsonResult) {});
+      }
+    } else {
+#if NEODESK_CLIENT_HAVE_RTC
+      std::shared_ptr<client::ControllerSession> session;
+      {
+        std::lock_guard<std::mutex> lock(controller_holder->mutex);
+        session = controller_holder->session;
+      }
+      if (session) {
+        session->SetDiagnosticsEnabled(false);
+      }
+#endif
+      controller_ui_metrics_->SetDetailedEnabled(false);
+    }
+    observability::Info("ui", "diagnostics.closed",
+                        "Diagnostics window closed",
+                        {{"role", role}});
+    diagnostics_ui->window->hide();
+    diagnostics_ui.reset();
+    host_diagnostics_request_pending_ = false;
+  }
+
+  void OpenDiagnostics(const std::string& role) {
+    if (diagnostics_ui) {
+      if (diagnostics_ui->role == role) {
+#if defined(__APPLE__)
+        NeoSlintFocusWindow(&diagnostics_ui->window->window());
+#endif
+        return;
+      }
+      CloseDiagnostics();
+    }
+    auto diag_window = DiagnosticsWindow::create();
+    diag_window->set_is_host(role == "host");
+    diag_window->set_recording(true);
+    diag_window->set_recording_since("—");
+    diag_window->set_updated_at("—");
+    diag_window->set_error_message("");
+    auto close_flag = std::make_shared<std::atomic<bool>>(false);
+    diag_window->on_close_diagnostics([close_flag]() {
+      close_flag->store(true);
+    });
+    diag_window->window().on_close_requested([close_flag]() {
+      close_flag->store(true);
+      return slint::CloseRequestResponse::HideWindow;
+    });
+    auto ui = std::make_unique<DiagnosticsUi>(diag_window);
+    ui->close_requested = close_flag;
+    ui->role = role;
+    diagnostics_ui = std::move(ui);
+    observability::Info("ui", "diagnostics.opened",
+                        "Diagnostics window opened",
+                        {{"role", role}});
+    diagnostics_ui->window->show();
+    ConfigureDiagnosticsWindowIfNeeded();
+#if defined(__APPLE__)
+    NeoSlintFocusWindow(&diagnostics_ui->window->window());
+#endif
+    if (role == "host") {
+      RequestHostDiagnostics(true);
+    } else {
+      controller_ui_metrics_->SetDetailedEnabled(true);
+#if NEODESK_CLIENT_HAVE_RTC
+      std::shared_ptr<client::ControllerSession> session;
+      {
+        std::lock_guard<std::mutex> lock(controller_holder->mutex);
+        session = controller_holder->session;
+      }
+      if (session) {
+        session->SetDiagnosticsEnabled(true);
+      }
+#endif
+      ApplyControllerDiagnosticsNow();
+    }
+  }
+
   void OpenSettings() {
     if (!settings_ui) {
       auto sw = SettingsWindow::create();
@@ -402,6 +1069,7 @@ struct HostUi::Impl {
         (void)platform::RequestInputCapturePermission();
         UpdateSettingsState();
       });
+      sw->on_open_diagnostics([this]() { OpenDiagnostics("host"); });
       settings_ui = std::make_unique<SettingsUi>(sw);
       settings_ui->window->show();
     } else {
@@ -560,6 +1228,8 @@ struct HostUi::Impl {
     }
     const double nx = std::clamp(event.window_x / width, 0.0, 1.0);
     const double ny = std::clamp(event.window_y / height, 0.0, 1.0);
+    controller_ui_metrics_->IncrementCounter("input.events_captured");
+    const auto send_start = std::chrono::steady_clock::now();
     client::ControllerInputEvent out;
     out.x = static_cast<std::uint16_t>(std::lround(nx * 65535.0));
     out.y = static_cast<std::uint16_t>(std::lround(ny * 65535.0));
@@ -590,7 +1260,14 @@ struct HostUi::Impl {
         out.type = client::ControllerInputEvent::Type::KeyUp;
         break;
     }
-    (void)session->SendInput(out);
+    auto sent = session->SendInput(out);
+    if (sent) {
+      controller_ui_metrics_->ObserveLatency(
+          "input.capture_to_send_ms",
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - send_start)
+              .count());
+    }
 #else
     (void)event;
 #endif
@@ -602,8 +1279,22 @@ struct HostUi::Impl {
     }
     ConfigureMainWindowIfNeeded();
     ConfigureSettingsWindowIfNeeded();
+    ConfigureDiagnosticsWindowIfNeeded();
     if (settings_ui && (++settings_refresh_ticks_ % 5 == 0)) {
       UpdateSettingsState();
+    }
+    if (diagnostics_ui) {
+      if (diagnostics_ui->close_requested->load()) {
+        CloseDiagnostics();
+      } else if (++diagnostics_ui->refresh_ticks % 3 == 0) {
+        if (diagnostics_ui->role == "host") {
+          if (!host_diagnostics_request_pending_) {
+            RequestHostDiagnostics(false);
+          }
+        } else {
+          ApplyControllerDiagnosticsNow();
+        }
+      }
     }
     if (!session_ui) {
       if (input_capture && input_capture_started) {
@@ -628,6 +1319,28 @@ struct HostUi::Impl {
     if (session_ui->window->get_video_active() != active) {
       session_ui->window->set_video_active(active);
     }
+    if (session_ui->video_surface) {
+      const auto surface_stats = session_ui->video_surface->Stats();
+      controller_ui_metrics_->SetCounter(
+          "render.submitted_frames",
+          static_cast<std::int64_t>(surface_stats.submitted_frames));
+      controller_ui_metrics_->SetCounter(
+          "render.rendered_frames",
+          static_cast<std::int64_t>(surface_stats.rendered_frames));
+      controller_ui_metrics_->SetCounter(
+          "render.dropped_frames",
+          static_cast<std::int64_t>(surface_stats.dropped_frames));
+      controller_ui_metrics_->SetCounter(
+          "render.skipped_invisible_frames",
+          static_cast<std::int64_t>(surface_stats.skipped_invisible_frames));
+      controller_ui_metrics_->SetCounter(
+          "render.drawable_timeout_frames",
+          static_cast<std::int64_t>(surface_stats.drawable_timeout_frames));
+      if (surface_stats.width > 0 && surface_stats.height > 0) {
+        controller_ui_metrics_->SetGauge("video.width", surface_stats.width);
+        controller_ui_metrics_->SetGauge("video.height", surface_stats.height);
+      }
+    }
     if (session_ui->video_surface && active) {
       const auto stats = session_ui->video_surface->Stats();
       if (stats.width > 0 && stats.height > 0) {
@@ -637,6 +1350,13 @@ struct HostUi::Impl {
                 session_ui->window->get_resolution_text())) != resolution) {
           session_ui->window->set_resolution_text(
               slint::SharedString(resolution));
+        }
+        if (!first_frame_logged_) {
+          first_frame_logged_ = true;
+          observability::Info("ui", "video.first_frame",
+                              "First remote video frame rendered",
+                              {{"width", stats.width},
+                               {"height", stats.height}});
         }
       }
       const auto now = std::chrono::steady_clock::now();
@@ -655,6 +1375,7 @@ struct HostUi::Impl {
                                : 0.0;
         last_fps_sample_ = now;
         last_fps_frames_ = stats.submitted_frames;
+        controller_ui_metrics_->SetGauge("render.fps", fps);
         char buffer[32];
         std::snprintf(buffer, sizeof(buffer), "%.0f fps", fps);
         session_ui->window->set_fps_text(slint::SharedString(buffer));
@@ -757,6 +1478,9 @@ struct HostUi::Impl {
         }
       }
       session->Stop();
+      observability::Error("ui", "controller.connect_failed",
+                           "Controller session failed to start",
+                           {{"error", started.error().message}});
       if (session_ui) {
         session_ui->window->set_joined(false);
         session_ui->window->set_session_state("failed");
@@ -785,6 +1509,9 @@ struct HostUi::Impl {
       return;
     }
     if (!platform::HasInputCapturePermission()) {
+      observability::Info("ui", "permissions.request",
+                          "Requesting Input Monitoring permission",
+                          {{"kind", "input_monitoring"}});
       (void)platform::RequestInputCapturePermission();
     }
     auto result = session->RequestControl();
@@ -863,6 +1590,11 @@ struct HostUi::Impl {
     window->set_connect_error("");
     window->set_join_code("");
     capture_permission_requested_ = false;
+    first_frame_logged_ = false;
+    controller_ui_metrics_->ResetAll();
+    observability::Info("ui", "controller.connect_requested",
+                        "Opening controller session window",
+                        {{"server_url", server_url}});
 
     auto session_window = SessionWindow::create();
     session_window->set_joined(false);
@@ -893,6 +1625,59 @@ struct HostUi::Impl {
       video_config.fit = platform::VideoFit::Contain;
       video_config.vsync = true;
       ui->video_surface->SetConfig(video_config);
+      auto metrics = controller_ui_metrics_;
+      ui->video_surface->SetPresentationCallback(
+          [metrics](const platform::PresentedFrameInfo& info) {
+            const std::int64_t submit_us =
+                static_cast<std::int64_t>(info.frame_timestamp_us);
+            if (submit_us > 0 && info.presented_at_us > submit_us) {
+              metrics->ObserveLatency(
+                  "latency.render_ms",
+                  static_cast<double>(info.presented_at_us - submit_us) /
+                      1000.0);
+            }
+            if (info.capture_timestamp_us > 0 &&
+                info.presented_at_us > info.capture_timestamp_us) {
+              const double total_ms = static_cast<double>(
+                                          info.presented_at_us -
+                                          info.capture_timestamp_us) /
+                                      1000.0;
+              if (total_ms < 600000.0) {
+                metrics->ObserveLatency("latency.end_to_end_ms", total_ms);
+              }
+              if (info.receive_timestamp_us > 0 &&
+                  info.receive_timestamp_us > info.capture_timestamp_us) {
+                metrics->ObserveLatency(
+                    "latency.capture_to_receive_ms",
+                    static_cast<double>(info.receive_timestamp_us -
+                                        info.capture_timestamp_us) /
+                        1000.0);
+              }
+            }
+            if (info.receive_timestamp_us > 0 &&
+                info.decode_start_us > info.receive_timestamp_us) {
+              metrics->ObserveLatency(
+                  "latency.receive_to_decode_ms",
+                  static_cast<double>(info.decode_start_us -
+                                      info.receive_timestamp_us) /
+                      1000.0);
+            }
+            if (info.decode_start_us > 0 &&
+                info.decode_finish_us > info.decode_start_us) {
+              metrics->ObserveLatency(
+                  "latency.decode_ms",
+                  static_cast<double>(info.decode_finish_us -
+                                      info.decode_start_us) /
+                      1000.0);
+            }
+            if (info.decode_finish_us > 0 &&
+                submit_us > info.decode_finish_us) {
+              metrics->ObserveLatency(
+                  "latency.decode_to_submit_ms",
+                  static_cast<double>(submit_us - info.decode_finish_us) /
+                      1000.0);
+            }
+          });
       ui->video_sink =
           std::make_unique<client::VideoSurfaceSink>(*ui->video_surface);
     }
@@ -900,6 +1685,8 @@ struct HostUi::Impl {
     session_window->on_request_control([this]() { RequestControl(); });
     session_window->on_release_control([this]() { ReleaseControl(); });
     session_window->on_cycle_resolution([this]() { CycleResolution(); });
+    session_window->on_open_diagnostics(
+        [this]() { OpenDiagnostics("controller"); });
     auto close_flag = ui->close_requested;
     session_window->on_disconnect_session([close_flag]() {
       close_flag->store(true);
@@ -924,6 +1711,9 @@ struct HostUi::Impl {
   }
 
   void CloseControllerSession() {
+    if (diagnostics_ui && diagnostics_ui->role == "controller") {
+      CloseDiagnostics();
+    }
 #if NEODESK_CLIENT_HAVE_RTC
     std::shared_ptr<client::ControllerSession> session;
     {
@@ -947,6 +1737,8 @@ struct HostUi::Impl {
       session_ui->window->hide();
       session_ui.reset();
     }
+    observability::Info("ui", "controller.session_window_closed",
+                        "Controller session window closed");
     window->set_session_open(false);
     window->set_session_summary("");
   }
@@ -955,6 +1747,7 @@ struct HostUi::Impl {
     if (stopped) {
       return;
     }
+    CloseDiagnostics();
     stopped = true;
     ui_timer.stop();
     if (input_capture) {
@@ -1030,6 +1823,7 @@ ipc::Result<std::unique_ptr<HostUi>> HostUi::Create(Options options) {
       raw_ipc->window->set_connected(true);
       raw_ipc->window->set_error_message("");
       raw_ipc->window->set_status_message("Connected to hostd");
+      observability::Info("ui", "ipc.connected", "Connected to hostd");
       raw_ipc->UpdateSettingsState();
     });
   });
@@ -1041,6 +1835,8 @@ ipc::Result<std::unique_ptr<HostUi>> HostUi::Create(Options options) {
       raw_ipc->window->set_connected(false);
       raw_ipc->window->set_status_message(
           "Disconnected from hostd — retrying...");
+      observability::Warn("ui", "ipc.disconnected",
+                          "Disconnected from hostd, retrying");
       raw_ipc->UpdateSettingsState();
     });
   });

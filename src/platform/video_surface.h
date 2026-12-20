@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace neodesk::platform {
@@ -20,6 +21,15 @@ struct NativeVideoFrame {
   const void* handle = nullptr;
   int width = 0;
   int height = 0;
+  // Producer monotonic timestamp (microseconds) used to correlate the frame
+  // with a later presentation callback; 0 if unknown. This is the time the
+  // frame was submitted to the surface.
+  std::uint64_t timestamp_us = 0;
+  // Local monotonic timing propagated from the RTC receiver (microseconds).
+  std::int64_t capture_timestamp_us = 0;
+  std::int64_t receive_timestamp_us = 0;
+  std::int64_t decode_start_us = 0;
+  std::int64_t decode_finish_us = 0;
 
   // CpuI420 planes.
   const uint8_t* y = nullptr;
@@ -44,6 +54,19 @@ struct VideoSurfaceConfig {
   int left_inset_logical = 0;
   VideoFit fit = VideoFit::Contain;
   bool vsync = true;
+};
+
+// Invoked when the GPU has actually presented a frame. Platform backends emit
+// this from a naturally cross-platform completion primitive (Metal command
+// buffer completion, D3D fence, Vulkan fence/swapchain). Callback may run on a
+// backend thread; implementations must be thread-safe.
+struct PresentedFrameInfo {
+  std::uint64_t frame_timestamp_us = 0;
+  std::int64_t presented_at_us = 0;
+  std::int64_t capture_timestamp_us = 0;
+  std::int64_t receive_timestamp_us = 0;
+  std::int64_t decode_start_us = 0;
+  std::int64_t decode_finish_us = 0;
 };
 
 struct VideoSurfaceStats {
@@ -75,6 +98,11 @@ class VideoSurface {
 
   virtual void SetConfig(const VideoSurfaceConfig& config) = 0;
   virtual VideoSurfaceConfig Config() const = 0;
+
+  using PresentationCallback = std::function<void(const PresentedFrameInfo&)>;
+  virtual void SetPresentationCallback(PresentationCallback callback) {
+    (void)callback;
+  }
 
   virtual VideoSurfaceStats Stats() const = 0;
 };

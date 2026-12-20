@@ -381,14 +381,17 @@ Result<VideoFrame> NativeVideoFrameBuffer::ToCpuI420() const {
 
 struct VideoFrame::Impl {
   std::shared_ptr<const internal::VideoFrameBuffer> buffer;
+  VideoFrameTiming timing;
 };
 
 namespace detail {
 
 VideoFrame VideoFrameAccess::Wrap(
-    std::shared_ptr<const internal::VideoFrameBuffer> buffer) {
+    std::shared_ptr<const internal::VideoFrameBuffer> buffer,
+    VideoFrameTiming timing) {
   auto impl = std::make_shared<VideoFrame::Impl>();
   impl->buffer = std::move(buffer);
+  impl->timing = timing;
   return VideoFrame(std::move(impl));
 }
 
@@ -534,6 +537,10 @@ MemoryType VideoFrame::memory_type() const noexcept {
 std::chrono::microseconds VideoFrame::timestamp() const noexcept {
   return (impl_ && impl_->buffer) ? impl_->buffer->timestamp()
                                   : std::chrono::microseconds{0};
+}
+
+VideoFrameTiming VideoFrame::timing() const noexcept {
+  return impl_ ? impl_->timing : VideoFrameTiming{};
 }
 
 std::size_t VideoFrame::plane_count() const noexcept {
