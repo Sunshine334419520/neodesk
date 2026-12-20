@@ -1,0 +1,8 @@
+# Pinned upstream WebRTC revision for NeoRtc.
+# Update this file to bump WebRTC; the build will re-sync, re-apply patches and rebuild.
+#
+# Updated:   2026-12-19
+# Upstream main at update time: b9d8abadc582c0e2980fff664ab24fd3f1781625 (2026-12-19)
+WEBRTC_REPO=https://webrtc.googlesource.com/src.git
+WEBRTC_REF=refs/branch-heads/8226
+WEBRTC_COMMIT=fde5e09f6f84aa74cf6c1af473e86a576600a532

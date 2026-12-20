@@ -1,0 +1,7 @@
+/build/
+/third_party/webrtc/
+/third_party/fetch/
+/CMakeUserPresets.json
+.DS_Store
+__pycache__/
+*.pyc

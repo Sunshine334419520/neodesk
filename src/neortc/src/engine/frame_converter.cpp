@@ -1,0 +1,209 @@
+#include "engine/frame_converter.h"
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+
+#include "api/make_ref_counted.h"
+#include "api/scoped_refptr.h"
+#include "api/video/i420_buffer.h"
+#include "api/video/video_frame_buffer.h"
+#include "media/video_frame_buffer.h"
+#include "rtc_base/time_utils.h"
+
+namespace neortc::internal {
+namespace {
+
+using neortc::Error;
+using neortc::ErrorCode;
+using neortc::MemoryType;
+using neortc::PixelFormat;
+using neortc::Result;
+using neortc::VideoFrame;
+
+int64_t ToWebRtcTimestamp(std::chrono::microseconds timestamp) {
+  if (timestamp.count() > 0) {
+    return timestamp.count();
+  }
+  return static_cast<int64_t>(webrtc::TimeMicros());
+}
+
+webrtc::scoped_refptr<webrtc::I420Buffer> FrameToI420Buffer(
+    const VideoFrame& frame) {
+  Result<VideoFrame> i420 = frame.ToCpuI420();
+  if (!i420) {
+    return nullptr;
+  }
+  if (i420->width() <= 0 || i420->height() <= 0 ||
+      i420->plane_count() < 3) {
+    return nullptr;
+  }
+  const int width = i420->width();
+  const int height = i420->height();
+  const std::span<const uint8_t> y = i420->plane(0);
+  const std::span<const uint8_t> u = i420->plane(1);
+  const std::span<const uint8_t> v = i420->plane(2);
+  const int stride_y = i420->stride(0);
+  const int stride_u = i420->stride(1);
+  const int stride_v = i420->stride(2);
+  if (stride_y <= 0 || stride_u <= 0 || stride_v <= 0 || y.empty() ||
+      u.empty() || v.empty()) {
+    return nullptr;
+  }
+  return webrtc::I420Buffer::Copy(
+      width, height, y.data(), stride_y, u.data(), stride_u, v.data(),
+      stride_v);
+}
+
+// Wraps a native NeoRtc frame for WebRTC. The underlying buffer is kept alive
+// by the NeoRtc frame; ToI420() converts lazily for software encoders.
+class NativeWebRtcFrameBuffer : public webrtc::VideoFrameBuffer {
+ public:
+  explicit NativeWebRtcFrameBuffer(
+      std::shared_ptr<const neortc::internal::VideoFrameBuffer> source)
+      : source_(std::move(source)) {}
+
+  Type type() const override { return Type::kNative; }
+  int width() const override { return source_ ? source_->width() : 0; }
+  int height() const override { return source_ ? source_->height() : 0; }
+
+  webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override {
+    if (!source_) {
+      return nullptr;
+    }
+    const VideoFrame frame = neortc::detail::VideoFrameAccess::Wrap(source_);
+    return FrameToI420Buffer(frame);
+  }
+
+  std::string storage_representation() const override {
+    return "NeoRtcNativeFrame";
+  }
+
+ private:
+  std::shared_ptr<const neortc::internal::VideoFrameBuffer> source_;
+};
+
+class WebRtcI420FrameBuffer
+    : public neortc::internal::VideoFrameBuffer,
+      public std::enable_shared_from_this<WebRtcI420FrameBuffer> {
+ public:
+  WebRtcI420FrameBuffer(webrtc::scoped_refptr<webrtc::VideoFrameBuffer> owner,
+                        const webrtc::I420BufferInterface* i420,
+                        std::chrono::microseconds timestamp)
+      : owner_(std::move(owner)), i420_(i420), timestamp_(timestamp) {}
+
+  int width() const noexcept override { return i420_->width(); }
+  int height() const noexcept override { return i420_->height(); }
+  PixelFormat format() const noexcept override { return PixelFormat::I420; }
+  MemoryType memory_type() const noexcept override { return MemoryType::Cpu; }
+  std::chrono::microseconds timestamp() const noexcept override {
+    return timestamp_;
+  }
+  std::size_t plane_count() const noexcept override { return 3; }
+
+  std::span<const uint8_t> plane(std::size_t index) const noexcept override {
+    switch (index) {
+      case 0:
+        return std::span<const uint8_t>(
+            i420_->DataY(),
+            static_cast<size_t>(i420_->StrideY()) * i420_->height());
+      case 1:
+        return std::span<const uint8_t>(
+            i420_->DataU(), static_cast<size_t>(i420_->StrideU()) *
+                                i420_->ChromaHeight());
+      case 2:
+        return std::span<const uint8_t>(
+            i420_->DataV(), static_cast<size_t>(i420_->StrideV()) *
+                                i420_->ChromaHeight());
+      default:
+        return {};
+    }
+  }
+
+  int stride(std::size_t index) const noexcept override {
+    switch (index) {
+      case 0:
+        return i420_->StrideY();
+      case 1:
+        return i420_->StrideU();
+      case 2:
+        return i420_->StrideV();
+      default:
+        return 0;
+    }
+  }
+
+  Result<VideoFrame> ToCpuI420() const override {
+    return VideoFrame::FromI420(
+        width(), height(), plane(0), plane(1), plane(2), stride(0), stride(1),
+        stride(2), timestamp_);
+  }
+
+ private:
+  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> owner_;
+  const webrtc::I420BufferInterface* i420_ = nullptr;
+  std::chrono::microseconds timestamp_{0};
+};
+
+}  // namespace
+
+Result<webrtc::VideoFrame> ToWebRtcVideoFrame(const VideoFrame& frame) {
+  auto buffer = neortc::detail::VideoFrameAccess::Unwrap(frame);
+  if (!buffer) {
+    return Error{ErrorCode::InvalidState, "video frame is empty"};
+  }
+  if (buffer->width() <= 0 || buffer->height() <= 0) {
+    return Error{ErrorCode::InvalidArgument,
+                 "video frame has invalid dimensions"};
+  }
+
+  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> webrtc_buffer;
+  if (buffer->memory_type() == MemoryType::Native) {
+    webrtc_buffer =
+        webrtc::make_ref_counted<NativeWebRtcFrameBuffer>(std::move(buffer));
+  } else {
+    webrtc::scoped_refptr<webrtc::I420Buffer> i420 =
+        FrameToI420Buffer(frame);
+    if (!i420) {
+      return Error{ErrorCode::NotSupported,
+                   "failed to convert CPU video frame to I420"};
+    }
+    webrtc_buffer = std::move(i420);
+  }
+
+  const int64_t timestamp_us = ToWebRtcTimestamp(frame.timestamp());
+  webrtc::VideoFrame webrtc_frame(webrtc_buffer, webrtc::kVideoRotation_0,
+                                  timestamp_us);
+  return webrtc_frame;
+}
+
+Result<VideoFrame> FromWebRtcVideoFrame(const webrtc::VideoFrame& frame) {
+  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> buffer =
+      frame.video_frame_buffer();
+  if (!buffer || buffer->width() <= 0 || buffer->height() <= 0) {
+    return Error{ErrorCode::InvalidState, "empty WebRTC video frame"};
+  }
+  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> owner = buffer;
+  const webrtc::I420BufferInterface* i420 = nullptr;
+  if (buffer->type() == webrtc::VideoFrameBuffer::Type::kI420) {
+    i420 = buffer->GetI420();
+  }
+  if (!i420) {
+    webrtc::scoped_refptr<webrtc::I420BufferInterface> converted =
+        buffer->ToI420();
+    if (!converted) {
+      return Error{ErrorCode::NotSupported,
+                   "failed to convert decoded frame to I420"};
+    }
+    owner = converted;
+    i420 = converted.get();
+  }
+  const std::chrono::microseconds timestamp{frame.timestamp_us()};
+  auto neo_buffer = std::make_shared<WebRtcI420FrameBuffer>(
+      std::move(owner), i420, timestamp);
+  return neortc::detail::VideoFrameAccess::Wrap(std::move(neo_buffer));
+}
+
+}  // namespace neortc::internal

@@ -1,0 +1,233 @@
+export component ActionButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    callback clicked();
+
+    property <bool> hovered: touch.has-hover;
+
+    width: label_text.preferred-width + 36px;
+    height: 38px;
+    border-radius: 10px;
+    opacity: root.enabled ? 1.0 : 0.42;
+
+    background: !root.enabled ? #161C25
+        : root.primary ? (root.hovered ? #1D4ED8 : #2563EB)
+        : root.danger ? (root.hovered ? #3A1921 : #2A141A)
+        : (root.hovered ? #1C2532 : #141B25);
+
+    border-width: 1px;
+    border-color: !root.enabled ? #222B37
+        : root.primary ? #3B82F6
+        : root.danger ? #7F2B3A
+        : #263140;
+
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 18px;
+        padding-right: 18px;
+
+        label_text := Text {
+            text: root.label;
+            color: root.primary ? #FFFFFF : (root.danger ? #FDA4AF : #D8E2EE);
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component TextField inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    callback edited(string);
+
+    height: 42px;
+    border-radius: 10px;
+    background: #0B1119;
+    border-width: 1px;
+    border-color: field_input.has-focus ? #3B82F6 : #263140;
+
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => {
+            field_input.focus();
+        }
+    }
+
+    field_input := TextInput {
+        x: 14px;
+        y: 0px;
+        width: parent.width - 28px;
+        height: parent.height;
+        text: root.text;
+        color: #E8EEF5;
+        font-size: 14px;
+        vertical-alignment: center;
+        single-line: true;
+        edited => {
+            root.text = field_input.text;
+            root.edited(field_input.text);
+        }
+    }
+}
+
+export component FloatingButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    callback clicked();
+
+    property <bool> hovered: touch.has-hover;
+
+    width: label_text.preferred-width + 26px;
+    height: 32px;
+    border-radius: 16px;
+    opacity: root.enabled ? 1.0 : 0.42;
+
+    background: !root.enabled ? #FFFFFF0D
+        : root.primary ? (root.hovered ? #3B82F6 : #2563EB)
+        : root.danger ? (root.hovered ? #3A1921 : #FFFFFF0D)
+        : (root.hovered ? #FFFFFF1C : #FFFFFF0D);
+
+    border-width: 1px;
+    border-color: !root.enabled ? #FFFFFF1A
+        : root.primary ? #93C5FD80
+        : root.danger ? (root.hovered ? #FB718580 : #FFFFFF1A)
+        : #FFFFFF1F;
+
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 13px;
+        padding-right: 13px;
+
+        label_text := Text {
+            text: root.label;
+            color: root.primary ? #FFFFFF : (root.danger ? #FDA4AF : #DCE6F2);
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component MiniButton inherits Rectangle {
+    in property <string> label: "";
+    callback clicked();
+
+    property <bool> hovered: touch.has-hover;
+
+    width: mini_text.preferred-width + 18px;
+    height: 28px;
+    border-radius: 8px;
+    background: root.hovered ? #1C2532 : #141B25;
+    border-width: 1px;
+    border-color: root.hovered ? #334155 : #263140;
+
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 8px;
+        padding-right: 8px;
+
+        mini_text := Text {
+            text: root.label;
+            color: #D8E2EE;
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text: "";
+    in property <color> tone: #94A3B8;
+    in property <color> fill: #141A22;
+    in property <color> edge: #232C38;
+
+    width: badge_text.preferred-width + 20px;
+    height: 24px;
+    border-radius: 12px;
+    background: root.fill;
+    border-width: 1px;
+    border-color: root.edge;
+
+    badge_text := Text {
+        text: root.text;
+        color: root.tone;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component StatusOrb inherits Rectangle {
+    in property <bool> active: false;
+    in property <bool> alert: false;
+
+    width: 68px;
+    height: 68px;
+    border-radius: 34px;
+    background: root.active
+        ? @linear-gradient(135deg, #0F3D2E 0%, #0B1F1A 100%)
+        : root.alert
+            ? @linear-gradient(135deg, #4A3510 0%, #251B09 100%)
+            : @linear-gradient(135deg, #1B2431 0%, #10151D 100%);
+    border-width: 1px;
+    border-color: root.active ? #1F6B4E : (root.alert ? #6B4E16 : #2A3544);
+
+    Rectangle {
+        width: 42px;
+        height: 42px;
+        border-radius: 21px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: root.active
+            ? @linear-gradient(135deg, #14634A 0%, #0E3B2E 100%)
+            : root.alert
+                ? @linear-gradient(135deg, #6B4E16 0%, #3B2A0C 100%)
+                : @linear-gradient(135deg, #222E3D 0%, #161D27 100%);
+        border-width: 1px;
+        border-color: root.active ? #2C8A65 : (root.alert ? #8A6A22 : #334155);
+
+        Rectangle {
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: root.active ? #34D399 : (root.alert ? #F59E0B : #64748B);
+        }
+    }
+}

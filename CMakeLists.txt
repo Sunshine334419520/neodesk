@@ -1,0 +1,53 @@
+cmake_minimum_required(VERSION 3.20)
+project(NeoDesk VERSION 0.1.0 LANGUAGES CXX)
+
+if(APPLE)
+  enable_language(OBJCXX)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(NEODESK_ROOT_DIR "${CMAKE_SOURCE_DIR}")
+set(NEODESK_SRC_DIR "${CMAKE_SOURCE_DIR}/src")
+
+option(NEODESK_BUILD_NEORTC
+       "Include NeoRtc (building it triggers the pinned WebRTC bootstrap)" ON)
+
+include(cmake/Dependencies.cmake)
+
+enable_testing()
+
+add_subdirectory(src/neobase)
+if(NEODESK_BUILD_NEORTC)
+  set(NEORT_C_BUILD_WEBRTC_LIB ON CACHE BOOL "" FORCE)
+  set(NEORT_C_BUILD_TESTS ON CACHE BOOL "" FORCE)
+else()
+  set(NEORT_C_BUILD_WEBRTC_LIB OFF CACHE BOOL "" FORCE)
+  set(NEORT_C_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+endif()
+add_subdirectory(src/neortc)
+option(NEODESK_NET_BUILD_TESTS "Build NeoDesk net tests" ON)
+add_subdirectory(src/net)
+option(NEODESK_PROTOCOL_BUILD_TESTS "Build NeoDesk protocol tests" ON)
+add_subdirectory(src/protocol)
+option(NEODESK_SIGNALING_BUILD_TESTS "Build NeoDesk signaling tests" ON)
+add_subdirectory(src/signaling)
+option(NEODESK_IPC_BUILD_TESTS "Build NeoDesk IPC tests" ON)
+add_subdirectory(src/ipc)
+option(NEODESK_CORE_BUILD_TESTS "Build NeoDesk core tests" ON)
+add_subdirectory(src/core)
+add_subdirectory(src/platform)
+add_subdirectory(server/neodesk-server)
+option(NEODESK_CLIENT_BUILD_TESTS "Build NeoDesk client tests" ON)
+add_subdirectory(src/client)
+option(NEODESK_HOSTD_BUILD_TESTS "Build NeoDesk hostd tests" ON)
+add_subdirectory(src/hostd)
+add_subdirectory(src/ui)
+add_subdirectory(apps)
+
+add_subdirectory(tests)
+add_subdirectory(examples/slint_hello)
+add_subdirectory(examples/slint_video)
+add_subdirectory(examples/slint_video_metal)

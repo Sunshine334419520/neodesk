@@ -1,0 +1,13 @@
+export component SlintSmokeWindow inherits Window {
+    width: 320px;
+    height: 180px;
+    title: "NeoDesk Slint Smoke";
+    in property <string> message: "Slint smoke";
+
+    VerticalLayout {
+        padding: 16px;
+        Text {
+            text: root.message;
+        }
+    }
+}

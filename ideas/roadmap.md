@@ -47,3 +47,7 @@
 - **免费服务的带宽成本**：倾向自托管优先，公共中继只做兜底。
 - **跨平台工作量大**：采集和输入注入在三个系统上差异大，倾向先在单个平台做深。
 - **技术栈未定**：讨论中随口提过 Rust + TypeScript + Tauri + LiveKit，但均未确定，不要当作决策。
+
+## 后续讨论
+
+- 2026-12-19：技术栈已正式确定（全项目 C++、Slint UI、NeoRtc、自研极简 WS 信令 + P2P），**已晋升**至正式文档，见 [`docs/architecture/overview.md`](../docs/architecture/overview.md) 与 [`docs/adr/`](../docs/adr/README.md)。本文档中的版本范围仍为探索草稿。

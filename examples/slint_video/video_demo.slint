@@ -1,0 +1,25 @@
+export component VideoDemoWindow inherits Window {
+    width: 960px;
+    height: 600px;
+    title: "NeoDesk Slint + OpenGL Video Demo";
+    background: transparent;
+
+    in property <string> status: "Loading video...";
+
+    // Top overlay bar drawn by Slint above the native OpenGL video underlay.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 44px;
+        background: #101418;
+    }
+
+    Text {
+        x: 16px;
+        y: 13px;
+        text: root.status;
+        color: #e8eef5;
+        font-size: 15px;
+    }
+}

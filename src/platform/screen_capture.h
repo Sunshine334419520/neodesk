@@ -1,0 +1,129 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "neobase/result.h"
+#include "platform/video_surface.h"
+
+namespace neodesk::platform {
+
+enum class ScreenCaptureErrorCode {
+  InvalidArgument,
+  InvalidState,
+  PermissionDenied,
+  NotFound,
+  Unsupported,
+  Timeout,
+  Failed,
+};
+
+struct ScreenCaptureError {
+  ScreenCaptureErrorCode code = ScreenCaptureErrorCode::Failed;
+  std::string message;
+
+  friend bool operator==(const ScreenCaptureError&, const ScreenCaptureError&) =
+      default;
+};
+
+template <class T>
+using ScreenCaptureResult = neobase::Result<T, ScreenCaptureError>;
+
+enum class ScreenFrameFormat {
+  Nv12,   // two-plane NV12 CVPixelBuffer (420v / 420f)
+  Bgra8,  // packed BGRA8 CVPixelBuffer
+};
+
+struct DisplayInfo {
+  // Platform identifier (macOS: decimal CGDirectDisplayID).
+  std::string id;
+  std::string name;
+  // Logical desktop bounds in points / global display coordinates.
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+  // Native backing-store pixel dimensions.
+  int pixel_width = 0;
+  int pixel_height = 0;
+  double scale_factor = 1.0;
+  bool primary = false;
+};
+
+// One captured frame.
+//
+// The native handle is owned by buffer_ref; copy the ScreenFrame to extend
+// the lifetime of the underlying CVPixelBuffer. The handle is borrowed for the
+// duration of the callback if callers only inspect the frame synchronously.
+struct ScreenFrame {
+  ScreenFrameFormat format = ScreenFrameFormat::Nv12;
+  NativeFrameKind native_kind = NativeFrameKind::CvPixelBuffer;
+  const void* native_handle = nullptr;
+  std::shared_ptr<const void> buffer_ref;
+  int width = 0;
+  int height = 0;
+  int stride_y = 0;
+  int stride_uv = 0;
+  std::uint64_t frame_index = 0;
+  // Host monotonic receive timestamp (steady_clock since epoch).
+  std::chrono::microseconds timestamp{0};
+  std::string display_id;
+};
+
+struct ScreenCaptureConfig {
+  // Empty selects the primary display.
+  std::string display_id;
+  // Downscale cap in pixels; 0 disables the limit on that axis.
+  int max_width = 1920;
+  int max_height = 1080;
+  int max_fps = 30;
+  bool capture_cursor = true;
+  ScreenFrameFormat pixel_format = ScreenFrameFormat::Nv12;
+};
+
+struct ScreenCaptureStats {
+  std::uint64_t captured_frames = 0;
+  std::uint64_t delivered_frames = 0;
+  std::uint64_t dropped_frames = 0;
+  int width = 0;
+  int height = 0;
+  double configured_fps = 0.0;
+};
+
+using ScreenFrameCallback = std::function<void(const ScreenFrame& frame)>;
+using ScreenCaptureErrorCallback =
+    std::function<void(const ScreenCaptureError& error)>;
+
+// Enumerates capturable displays without requiring Screen Recording permission.
+ScreenCaptureResult<std::vector<DisplayInfo>> ListDisplays();
+
+// Screen Recording TCC permission helpers (macOS).
+bool HasScreenCapturePermission();
+// May display the system permission prompt on macOS; returns the immediate result.
+bool RequestScreenCapturePermission();
+
+// Abstract screen capturer. Start() is synchronous and validates/starts the
+// stream; frame callbacks are delivered on the capturer's internal thread and
+// must not block. Stop() must not be called from a frame/error callback.
+class ScreenCapturer {
+ public:
+  virtual ~ScreenCapturer() = default;
+
+  virtual ScreenCaptureResult<void> Start(
+      const ScreenCaptureConfig& config, ScreenFrameCallback on_frame,
+      ScreenCaptureErrorCallback on_error = {}) = 0;
+  virtual void Stop() = 0;
+  virtual bool IsRunning() const = 0;
+  virtual ScreenCaptureConfig Config() const = 0;
+  virtual ScreenCaptureStats Stats() const = 0;
+};
+
+// Platform implementation (ScreenCaptureKit on macOS). Other platforms return
+// Unsupported until their backends are implemented.
+ScreenCaptureResult<std::unique_ptr<ScreenCapturer>> CreateScreenCapturer();
+
+}  // namespace neodesk::platform

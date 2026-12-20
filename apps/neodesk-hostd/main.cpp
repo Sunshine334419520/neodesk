@@ -1,0 +1,108 @@
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <thread>
+
+#include "hostd/hostd_service.h"
+#include "ipc/endpoint_paths.h"
+
+namespace {
+
+std::atomic<bool> g_stop_requested{false};
+
+void OnSignal(int) { g_stop_requested.store(true); }
+
+void PrintUsage() {
+  std::fprintf(stderr,
+               "Usage: neodesk-hostd [--socket PATH] [--token-file PATH] "
+               "[--server-url ws://HOST:PORT] [--host-id ID] [--host-name NAME]\n");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  auto paths = neodesk::ipc::DefaultIpcPaths();
+  std::string socket_path = paths.socket_path;
+  std::string token_path = paths.token_path;
+  std::string server_url;
+  std::string host_id = "host";
+  std::string host_name = "NeoDesk Host";
+
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
+      socket_path = argv[++i];
+    } else if (std::strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) {
+      token_path = argv[++i];
+    } else if (std::strcmp(argv[i], "--server-url") == 0 && i + 1 < argc) {
+      server_url = argv[++i];
+    } else if (std::strcmp(argv[i], "--host-id") == 0 && i + 1 < argc) {
+      host_id = argv[++i];
+    } else if (std::strcmp(argv[i], "--host-name") == 0 && i + 1 < argc) {
+      host_name = argv[++i];
+    } else if (std::strcmp(argv[i], "--help") == 0 ||
+               std::strcmp(argv[i], "-h") == 0) {
+      PrintUsage();
+      return 0;
+    } else {
+      PrintUsage();
+      return 2;
+    }
+  }
+
+  const std::filesystem::path runtime_dir =
+      std::filesystem::path(socket_path).parent_path();
+  if (!runtime_dir.empty()) {
+    auto ensured = neodesk::ipc::EnsureIpcDirectory(runtime_dir.string());
+    if (!ensured) {
+      std::fprintf(stderr, "neodesk-hostd: %s\n",
+                   ensured.error().message.c_str());
+      return 1;
+    }
+  }
+
+  auto token = neodesk::ipc::GenerateToken();
+  if (!token) {
+    std::fprintf(stderr, "neodesk-hostd: failed to generate token: %s\n",
+                 token.error().message.c_str());
+    return 1;
+  }
+  auto written = neodesk::ipc::WriteTokenFile(token_path, *token);
+  if (!written) {
+    std::fprintf(stderr, "neodesk-hostd: failed to write token: %s\n",
+                 written.error().message.c_str());
+    return 1;
+  }
+
+  neodesk::hostd::HostdService::Options options;
+  options.socket_path = socket_path;
+  options.token = *token;
+  options.server_url = server_url;
+  options.host_id = host_id;
+  options.host_name = host_name;
+  auto service_result = neodesk::hostd::HostdService::Create(options);
+  if (!service_result) {
+    std::fprintf(stderr, "neodesk-hostd: failed to start service: %s\n",
+                 service_result.error().message.c_str());
+    return 1;
+  }
+  auto service = std::move(*service_result);
+  service->Start();
+
+  std::signal(SIGINT, OnSignal);
+  std::signal(SIGTERM, OnSignal);
+
+  std::printf("neodesk-hostd: listening on %s (server=%s)\n",
+              socket_path.c_str(),
+              server_url.empty() ? "local-debug" : server_url.c_str());
+  std::fflush(stdout);
+  while (!g_stop_requested.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  service->Stop();
+  std::printf("neodesk-hostd: stopped\n");
+  return 0;
+}

@@ -1,0 +1,78 @@
+# v0 远程控制链路（桌面双端，无浏览器）
+
+> 状态：macOS 垂直切片已实现并验证 · 记录于 2026-12-20
+>
+> 本文记录 P0 桌面远程控制链路（不含 web-viewer）的模块职责、数据流与验证方式。
+
+## 1. 进程与模块
+
+```text
+neodesk (Slint UI + Controller)
+   │  IPC (host control)                 │ WSS/WS signaling + HTTP pairing
+   ▼                                     ▼
+neodesk-hostd (Host) ─── WebRTC P2P ─── neodesk-server (v0 HTTP + WS relay)
+   │
+   ├─ platform/ScreenCaptureKit (采集)
+   ├─ hostd/FrameScheduler (最新帧合并/背压) → NeoRtc H264 编码
+   ├─ hostd/HostSession (配对、信令、NeoRtc 会话、租约、输入闸门)
+   └─ platform/InputInjector (CGEventPost)
+```
+
+新增/完善的模块：
+
+- `src/net/`（`Neodesk::net`）：最小 POSIX TCP、HTTP/1.1 客户端/服务端解析、RFC6455 WebSocket 客户端/服务端（握手、掩码、分片、ping/pong/close、1 MiB 帧上限）。
+- `src/protocol/`：新增 `session.join / session.joined / session.peer_joined / session.peer_left` payload 编解码。
+- `src/signaling/`：
+  - `ControlPlaneClient`：`POST /api/v1/sessions`、`POST /api/v1/sessions/join`
+  - `WebSocketSignalingChannel`：WS 升级 + `session.join` 同步握手，会话信令收发（缓冲早到消息直到 `Start()`）、在线状态回调；实现 `TextChannel`
+- `server/neodesk-server/`：`SessionRegistry`（6 位配对码、Host 未连接时 10 分钟 TTL、CSPRNG token、单 Host + 多 Controller、Host 连接期间会话保持有效、Host 断开结束会话）、`SignalingServer`（HTTP 控制面 + `/ws` 中继 + 在线状态广播，支持多 Controller 同时在线）。
+- `src/platform/input.h` + `macos/input_mac.mm`：
+  - `InputInjector`：规范化坐标映射到主屏、`CGEventPost` 鼠标移动/按键/滚轮/键盘 + USB HID ↔ macOS 虚拟键码映射、按下状态跟踪与 `ReleaseAll`；权限检查 `CGPreflightPostEventAccess` / `CGRequestPostEventAccess`
+  - `InputCapture`：`NSEvent` local monitor 捕获 Controller 会话窗口鼠标/键盘/滚轮/修饰键，输出 HID usage 与窗口归一化坐标；支持 `SetTargetWindow` 限定只捕获会话窗口事件；仅在控制权授予时启用
+- `src/hostd/`：
+  - `FrameScheduler`：采集回调无阻塞提交 → 工作线程取最新帧推给 `VideoPublisher`，统计 submitted/pushed/replaced/dropped
+  - `HostSession`：真实 Host 流程——创建会话/配对码 → WS 加入 → 每个 Controller 加入后独立创建 NeoRtc Runtime/Session、`control`(可靠) / `input`(无序不可靠) / `input-events`(可靠) DataChannel、发布 H.264 视频（共享采集帧 fanout 到各参与者的 FrameScheduler/VideoPublisher）；通过 `PeerTextChannel` 按 `Envelope.from` 解复用各 Controller 信令。`SessionDomain` 维护多参与者与单一控制租约（同一时间仅一人持有控制权，其他人只读观看）；配对码在 Host 开启被控期间持续有效，允许后续参与者继续用同一码加入；最后一个参与者离开时停止采集但保留会话与配对码
+  - `HostdService`：`Options::server_url` 非空进入真实 Host 模式，否则保留本地调试假会话；IPC 状态合并 `HostSession::Snapshot()`；新增 `host.request_permission`
+- `src/client/ControllerSession`：配对码加入 HTTP → 创建 NeoRtc Session → WS 加入 → Answerer 信令 → 接收远端视频到 `VideoSink` → 处理 DataChannel → 控制请求/释放/10s 续租 → 发送二进制输入事件。
+- `src/ui/`：Slint 界面分为主窗口、会话窗口与设置窗口：
+  - 主窗口保持极简：左半区始终展示当前配对码（Host 开启被控期间不变，支持多人加入），右半区只保留 Connect 表单；窗口底部状态栏显示连接/参与人数/待审批请求（Approve/Deny）/当前控制者（Revoke）状态，不再占用配对码区域。开启/关闭被控与权限入口统一放在设置窗口
+  - 点击 Connect 后创建独立会话窗口：整个内容区铺满远端视频（Metal `VideoSurface`，无固定顶/底栏）；连接中显示居中状态卡片。浮动控件默认折叠为左上角圆形悬浮按钮（sliders 图标），可拖动，点击展开为玻璃质感工具栏，再次点击按钮折叠；展开后展示 host、实时 FPS、分辨率、控制状态、分辨率档位循环按钮（Auto 默认/1080p/720p/480p）、Request/Release control 与 Disconnect。分辨率档位通过 `control.video.config` 下发 Host 重启采集并广播。会话窗口使用 Slint `min-width/min-height` 作为可调整约束并由 C++ 设置初始尺寸（避免 Slint 将根窗口固定为初始宽高导致窗口无法缩放/全屏拉伸）；原生 macOS 标题栏绿色全屏按钮可用（`NSWindowCollectionBehaviorFullScreenPrimary`），Metal 视频视图每帧同步到 Slint 视图 bounds，使窗口缩放与全屏时视频渲染区域跟随调整。控制授予时本地窗口级输入捕获只转发该会话窗口事件（展开的浮动控件区域除外）
+  - 设置窗口（主窗口 Header `Settings`）集中放置 Hosting 开关、系统权限授权与调试诊断信息（session、capture、frames、input、lease、error），主界面不展示调试细节
+  - macOS 原生窗口统一将标题栏配置为不透明深色（即使 Slint 画布透明用于视频合成）
+- `apps/neodesk-hostd` 新增 `--server-url` / `--host-id` / `--host-name`；`apps/neodesk` 新增 `--server-url`（以及测试用 `--auto-pair`、`--open-settings`）。
+
+## 2. 控制面与信令流程
+
+1. Host 开启被控 → `ControlPlaneClient::CreateSession` 获取 `session_id / pairing_code / host_token`
+2. Host 以 `host_token` 连接 `/ws` 并发送 `session.join`（role=host）
+3. Controller 输入配对码 → `JoinSession` 获取 `participant_id / token / host_id` → 连接 `/ws` 并 `session.join`（role=controller）
+4. Server 发送 `session.joined`（含已有 peers）并相互广播 `session.peer_joined`
+5. Host 收到 Controller 加入后创建 NeoRtc Session（DataChannels + H264 视频发布）并通过 `EnvelopeSignalingTransport` 发起 Offer；Controller 创建 Answerer Session，经 WS 中继完成 Offer/Answer/ICE，建立 DTLS/SRTP P2P
+6. Host 采集帧（`CVPixelBuffer NV12`）→ `VideoFrame::FromNative` → `FrameScheduler` → `VideoPublisher`（kNative buffer，软件编码按需转 I420）→ H.264 RTP
+7. Controller 解码 → `RemoteVideoTrack` → `VideoSurfaceSink` → Metal `VideoSurface` 显示
+
+## 3. 控制租约与输入流程
+
+1. Controller 在 `control` DataChannel 发送 `control.lease.request`
+2. Host 校验参与者后用 `SessionDomain::RequestControl` 进入 `pending`，状态广播到 `neodesk` UI
+3. 用户点击 Approve/Deny → IPC `host.session.approve/deny` → Host 回复 `control.lease.grant` / `deny`
+4. 授予后 Controller 的 `InputCapture` 启用：鼠标/键盘事件编码为 `protocol::InputEvent` 二进制帧，经 `input`（移动/滚轮，不可靠）或 `input-events`（按键，可靠）DataChannel 发送
+5. Host 每条输入事件先通过 `SessionDomain::CanSendInput(controller, now)` 权威闸门，再调用 `InputInjector`；租约过期/撤销/释放/Controller 断开时调用 `ReleaseAll` 并广播 `control.lease.revoke`
+6. Controller 每 10 秒发送 `control.lease.renew` 续租（TTL 30 秒）
+
+## 4. 验证
+
+- `neodesk_server_signaling_test`：配对 HTTP API、同一配对码多参与者加入、WS 加入/在线状态、Offer/Answer 中继、鉴权失败
+- `neodesk_hostd_real_session_test`：真实 Server + HostdService + ControllerSession + Fake 采集/注入器端到端——配对、双 Controller 同时使用同一码连接并同时收到视频、控制租约仲裁/审批/输入注入/释放、参与者逐个离开后会话与配对码保持有效、最后一人离开停止采集、新 Controller 可继续用同一码加入
+- `neodesk_hostd_frame_scheduler_test`：最新帧合并与 dropped 统计
+- `neodesk_platform_input_test`：HID 映射与注入/捕获参数校验
+- 手动全栈冒烟：`neodesk-server` + `neodesk-hostd --server-url` + `neodesk --server-url --auto-pair CODE`，Controller UI 实际显示远端画面并收到真实帧（见截图验证）
+
+## 5. 当前限制与后续
+
+- 仅 macOS 有真实屏幕采集、输入注入、本地输入捕获与 Metal 表面；Windows/Linux 仍为 `Unsupported`
+- 信令与控制面仅 `ws://`/`http://`，WSS/TLS 与鉴权加固（限速、token 轮换等）待后续；公网 P2P 依赖 STUN，TURN 配置已预留
+- v0 单会话单 Host + 多 Controller（同时仅一人持有控制租约，其余只读）；不支持服务端持久化、多会话、浏览器 `web-viewer`
+- Controller 输入捕获为应用窗口级 `NSEvent` local monitor（不需要额外全局 Input Monitoring 权限），不是全系统全局抓取
+- 权限自动请求：Host 开启被控时自动请求 Screen Recording 与 Accessibility，并在控制请求/批准时再次请求缺失权限；HostSession 定时轮询权限状态，授权后自动更新 `input_state`、推送 `permissions` 状态并启动/恢复采集。Controller 在点击 Request control 以及控制被授予时自动请求输入监听/Input Monitoring 权限（`CGRequestListenEventAccess`）。设置界面始终展示三项权限状态与手动申请按钮。Metal 视频子视图通过 `hitTest` 返回 nil，避免拦截 Slint UI 和输入捕获窗口的鼠标事件
+- 尚未实现剪贴板/文件传输、音频、Agent 执行器与审计落盘；H.264 编码为 OpenH264 软件编码、解码为 FFmpeg H.264（VideoToolbox 硬件工厂待接入）

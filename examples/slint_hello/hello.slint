@@ -1,0 +1,52 @@
+import { Button } from "std-widgets.slint";
+
+export component HelloWindow inherits Window {
+    width: 480px;
+    height: 300px;
+    title: "Hello, NeoDesk";
+    background: #101418;
+
+    in-out property <int> count: 0;
+    callback quit();
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 14px;
+        alignment: center;
+
+        Text {
+            text: "Hello, NeoDesk!";
+            font-size: 28px;
+            font-weight: 700;
+            color: #e8eef5;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: root.count == 0 ? "Slint 1.19.1 · click the button"
+                                 : (root.count == 1 ? "Clicked once"
+                                                    : "Clicked multiple times");
+            color: #9aa7b4;
+            horizontal-alignment: center;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: 12px;
+
+            Button {
+                text: "Click me";
+                clicked => {
+                    root.count += 1;
+                }
+            }
+
+            Button {
+                text: "Quit";
+                clicked => {
+                    root.quit();
+                }
+            }
+        }
+    }
+}

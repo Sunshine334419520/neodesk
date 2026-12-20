@@ -1,0 +1,1242 @@
+import { ActionButton, Badge, FloatingButton, StatusOrb, TextField } from "components.slint";
+
+
+component DiagnosticRow inherits Rectangle {
+    in property <string> label: "";
+    in property <string> value: "";
+    in property <color> value_color: #D8E2EE;
+
+    height: 28px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 12px;
+
+        Text {
+            text: root.label;
+            color: #7C8BA0;
+            font-size: 12px;
+            font-weight: 600;
+            width: 150px;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: root.value;
+            color: root.value_color;
+            font-size: 12px;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    width: 780px;
+    height: 470px;
+    title: "NeoDesk";
+    background: #0A0E14;
+
+    // Host state (populated from hostd over local IPC)
+    in-out property <bool> connected: false;
+    in-out property <bool> host_enabled: false;
+    in-out property <bool> has_session: false;
+    in-out property <bool> pending_request: false;
+    in-out property <bool> control_granted: false;
+    in-out property <string> session_id: "";
+    in-out property <string> pending_requester: "";
+    in-out property <string> lease_state: "idle";
+    in-out property <string> lease_holder: "";
+    in-out property <string> status_message: "Connecting to hostd...";
+    in-out property <string> error_message: "";
+    in-out property <string> capture_state: "disabled";
+    in-out property <string> pairing_code: "";
+    in-out property <string> host_session_state: "idle";
+    in-out property <string> input_state: "disabled";
+    in-out property <int> participant_count: 0;
+    in-out property <string> peer_summary: "Waiting for connections";
+    in-out property <string> permission_warning: "";
+
+    // Connect form state
+    in-out property <string> server_url: "ws://127.0.0.1:8080";
+    in-out property <string> join_code: "";
+    in-out property <string> connect_error: "";
+    in-out property <bool> session_open: false;
+    in-out property <string> session_summary: "Session window is open";
+
+    callback toggle_host(bool);
+    callback approve();
+    callback deny();
+    callback revoke();
+    callback request_permission(string);
+    callback connect_controller();
+    callback focus_session();
+    callback open_settings();
+
+    property <bool> host_active_session:
+        root.host_session_state == "connecting"
+        || root.host_session_state == "connected"
+        || root.host_session_state == "disconnected"
+        || root.host_session_state == "failed";
+
+    property <string> footer_status:
+        !root.connected ? "Connecting to hostd..."
+        : !root.host_enabled ? "Hosting is off"
+        : root.pending_request ? (root.pending_requester + " requests control")
+        : root.control_granted ? (root.lease_holder + " is in control")
+        : root.permission_warning != "" ? root.permission_warning
+        : root.participant_count > 0 ? root.peer_summary
+        : root.host_session_state == "error" ? "Reconnecting pairing session..."
+        : "Waiting for connections";
+
+    // Ambient backdrop
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(180deg, #0F1622 0%, #090C12 100%);
+    }
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 200px;
+        background: @linear-gradient(180deg, #111B2E 0%, #0A0E1400 100%);
+    }
+
+    VerticalLayout {
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 18px;
+        padding-bottom: 18px;
+        spacing: 14px;
+
+        // Header
+        HorizontalLayout {
+            height: 42px;
+            spacing: 12px;
+
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 12px;
+                background: @linear-gradient(135deg, #2563EB 0%, #7C3AED 100%);
+                border-width: 1px;
+                border-color: #5B8CFF80;
+
+                Text {
+                    text: "N";
+                    color: #FFFFFF;
+                    font-size: 20px;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: "NeoDesk";
+                color: #F3F7FC;
+                font-size: 19px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                width: 0px;
+                background: transparent;
+            }
+
+            ActionButton {
+                label: "Settings";
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.open_settings();
+                }
+            }
+        }
+
+        // Two core actions: host on the left, connect on the right.
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 18px;
+
+            // ================= Host / pairing code =================
+            Rectangle {
+                horizontal-stretch: 5;
+                border-radius: 20px;
+                background: @linear-gradient(135deg, #121924 0%, #0D121A 100%);
+                border-width: 1px;
+                border-color: #1F2937;
+
+                VerticalLayout {
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-top: 18px;
+                    padding-bottom: 18px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "HOST THIS DEVICE";
+                        color: #60A5FA;
+                        font-size: 10px;
+                        font-weight: 700;
+                        letter-spacing: 1.6px;
+                    }
+
+                    VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        spacing: 14px;
+
+                        if !root.connected : Text {
+                            text: "Connecting to hostd...";
+                            color: #7C8BA0;
+                            font-size: 15px;
+                            horizontal-alignment: center;
+                        }
+
+                        if root.connected && !root.host_enabled : VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+
+                            Text {
+                                text: "Hosting is off";
+                                color: #E2E8F0;
+                                font-size: 19px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+
+                            Text {
+                                text: "Enable hosting in Settings";
+                                color: #7C8BA0;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        // The pairing code stays visible while hosting is
+                        // enabled so additional participants can join at any
+                        // time. Session/control status lives in the footer bar.
+                        if root.connected && root.host_enabled && root.pairing_code != "" : Rectangle {
+                            width: 310px;
+                            height: 188px;
+                            border-radius: 20px;
+                            background: @linear-gradient(135deg, #101F33 0%, #0B131E 100%);
+                            border-width: 1px;
+                            border-color: #1E3A5F;
+
+                            VerticalLayout {
+                                alignment: center;
+                                padding: 22px;
+                                spacing: 9px;
+
+                                Text {
+                                    text: "PAIRING CODE";
+                                    color: #60A5FA;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    letter-spacing: 1.6px;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: root.pairing_code;
+                                    color: #F8FAFC;
+                                    font-size: 50px;
+                                    font-weight: 800;
+                                    letter-spacing: 11px;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: "Enter this code in Connect on any device";
+                                    color: #93A7BF;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        if root.connected && root.host_enabled && root.pairing_code == "" && root.host_session_state == "error" : VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+
+                            Text {
+                                text: "Reconnecting pairing session...";
+                                color: #FCD34D;
+                                font-size: 17px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+
+                            Text {
+                                text: "Retrying automatically";
+                                color: #7C8BA0;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        if root.connected && root.host_enabled && root.pairing_code == "" && root.host_session_state != "error" : VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+
+                            Text {
+                                text: "Preparing pairing code...";
+                                color: #CBD5E1;
+                                font-size: 17px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    if root.error_message != "" : Text {
+                        text: root.error_message;
+                        color: #FDA4AF;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // ================= Connect =================
+            Rectangle {
+                horizontal-stretch: 4;
+                border-radius: 20px;
+                background: @linear-gradient(135deg, #121924 0%, #0D121A 100%);
+                border-width: 1px;
+                border-color: #1F2937;
+
+                VerticalLayout {
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-top: 18px;
+                    padding-bottom: 18px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "CONNECT TO A DEVICE";
+                        color: #A78BFA;
+                        font-size: 10px;
+                        font-weight: 700;
+                        letter-spacing: 1.6px;
+                    }
+
+                    VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        spacing: 10px;
+
+                        Text {
+                            text: "SERVER URL";
+                            color: #64748B;
+                            font-size: 10px;
+                            font-weight: 700;
+                            letter-spacing: 1.3px;
+                        }
+
+                        TextField {
+                            text: root.server_url;
+                            edited(value) => {
+                                root.server_url = value;
+                            }
+                        }
+
+                        Text {
+                            text: "PAIRING CODE";
+                            color: #64748B;
+                            font-size: 10px;
+                            font-weight: 700;
+                            letter-spacing: 1.3px;
+                        }
+
+                        TextField {
+                            text: root.join_code;
+                            edited(value) => {
+                                root.join_code = value;
+                            }
+                        }
+
+                        if root.connect_error != "" : Text {
+                            text: root.connect_error;
+                            color: #FDA4AF;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            padding-top: 2px;
+
+                            ActionButton {
+                                label: root.session_open ? "Session active" : "Connect";
+                                primary: true;
+                                enabled: !root.session_open && root.join_code != "";
+                                clicked => {
+                                    root.connect_controller();
+                                }
+                            }
+                        }
+
+                        if root.session_open : Rectangle {
+                            border-radius: 12px;
+                            background: #0F2A21;
+                            border-width: 1px;
+                            border-color: #1F5B45;
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 10px;
+                                alignment: start;
+
+                                Text {
+                                    text: "Session window open";
+                                    color: #86EFAC;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                ActionButton {
+                                    label: "Show";
+                                    primary: false;
+                                    clicked => {
+                                        root.focus_session();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom status bar: hosting / participants / control state.
+        Rectangle {
+            height: 42px;
+            border-radius: 12px;
+            background: root.pending_request ? #2A1F0C
+                : root.control_granted ? #0D241B
+                : root.permission_warning != "" ? #2A1F0C
+                : #0E141D;
+            border-width: 1px;
+            border-color: root.pending_request ? #6B4E16
+                : root.control_granted ? #1F5B45
+                : root.permission_warning != "" ? #6B4E16
+                : #1E2836;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 10px;
+                alignment: start;
+
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    y: (parent.height - self.height) / 2;
+                    background: !root.connected ? #F59E0B
+                        : root.pending_request ? #F59E0B
+                        : root.control_granted ? #34D399
+                        : root.permission_warning != "" ? #F59E0B
+                        : (root.host_enabled && root.participant_count > 0 ? #60A5FA : #64748B);
+                }
+
+                Text {
+                    text: root.footer_status;
+                    color: root.pending_request ? #FCD34D
+                        : root.control_granted ? #86EFAC
+                        : root.permission_warning != "" ? #FCD34D
+                        : #94A3B8;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                if root.error_message != "" : Text {
+                    text: root.error_message;
+                    color: #FDA4AF;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    width: 180px;
+                    overflow: elide;
+                }
+
+                if root.pending_request : HorizontalLayout {
+                    spacing: 8px;
+                    alignment: center;
+
+                    ActionButton {
+                        label: "Deny";
+                        danger: true;
+                        clicked => {
+                            root.deny();
+                        }
+                    }
+
+                    ActionButton {
+                        label: "Approve";
+                        primary: true;
+                        clicked => {
+                            root.approve();
+                        }
+                    }
+                }
+
+                if !root.pending_request && root.control_granted : ActionButton {
+                    label: "Revoke control";
+                    danger: true;
+                    clicked => {
+                        root.revoke();
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component SessionWindow inherits Window {
+    // Keep the window resizable; initial size is set from C++ before show.
+    min-width: 480px;
+    min-height: 300px;
+    title: "NeoDesk Session";
+    background: transparent;
+
+    in-out property <bool> joined: false;
+    in-out property <string> host_name: "";
+    in-out property <string> host_id: "";
+    in-out property <string> session_id: "";
+    in-out property <string> session_state: "connecting";
+    in-out property <string> control_state: "idle";
+    in-out property <bool> control_ready: false;
+    in-out property <string> error: "";
+    in-out property <bool> video_active: false;
+    in-out property <string> fps_text: "0 fps";
+    in-out property <string> resolution_text: "—";
+    in-out property <string> video_mode: "auto";
+
+    // Floating widget state: circular button at top-left by default; clicking
+    // it expands the bar, clicking it again collapses back to the button.
+    in-out property <bool> expanded: false;
+    in-out property <length> bar_x: 14px;
+    in-out property <length> bar_y: 14px;
+    property <length> drag_grab_x: 0px;
+    property <length> drag_grab_y: 0px;
+    property <length> drag_start_x: 0px;
+    property <length> drag_start_y: 0px;
+    property <bool> drag_moved: false;
+
+    callback request_control();
+    callback release_control();
+    callback disconnect_session();
+    callback cycle_resolution();
+
+    property <string> video_mode_text:
+        root.video_mode == "auto" ? "Auto"
+        : root.video_mode == "1080p" ? "1080p"
+        : root.video_mode == "720p" ? "720p"
+        : root.video_mode == "480p" ? "480p"
+        : root.video_mode;
+
+    // Opaque backdrop while negotiating; disappears once video is active so
+    // the native Metal surface fills the whole window edge-to-edge.
+    if !root.video_active : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(180deg, #0F1622 0%, #080B10 100%);
+
+        Rectangle {
+            width: 420px;
+            height: center_col.preferred-height + 48px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 18px;
+            background: #111821F2;
+            border-width: 1px;
+            border-color: root.session_state == "failed" || root.session_state == "error" ? #5A2633 : #202A38;
+
+            center_col := VerticalLayout {
+                padding: 24px;
+                spacing: 10px;
+                alignment: center;
+
+                Rectangle {
+                    width: 54px;
+                    height: 54px;
+                    border-radius: 27px;
+                    background: root.session_state == "failed" || root.session_state == "error" ? #2A1218 : #111923;
+                    border-width: 1px;
+                    border-color: root.session_state == "failed" || root.session_state == "error" ? #7F2B3A : #2A3544;
+
+                    Rectangle {
+                        width: 14px;
+                        height: 14px;
+                        border-radius: 7px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        background: root.session_state == "failed" || root.session_state == "error" ? #F87171
+                            : (root.session_state == "connected" ? #34D399 : #F59E0B);
+                    }
+                }
+
+                Text {
+                    text: root.session_state == "failed" || root.session_state == "error"
+                        ? "Connection failed"
+                        : (root.session_state == "disconnected"
+                            ? "Session disconnected"
+                            : "Establishing secure session...");
+                    color: #F1F5F9;
+                    font-size: 18px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.error != ""
+                        ? root.error
+                        : (root.control_ready
+                            ? "Waiting for the host video stream..."
+                            : "Negotiating WebRTC P2P with the host.");
+                    color: #8A99AD;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    max-width: 340px;
+                }
+            }
+        }
+    }
+
+    // Floating FAB that expands into a compact glass toolbar.
+    floating := Rectangle {
+        x: root.bar_x;
+        y: root.bar_y;
+        width: root.expanded ? 710px : 42px;
+        height: 42px;
+        border-radius: 21px;
+        background: #0D131DF2;
+        border-width: 1px;
+        border-color: #FFFFFF1F;
+        drop-shadow-blur: 20px;
+        drop-shadow-offset-x: 0px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #00000073;
+
+        // Circular accent trigger with a sliders icon.
+        Rectangle {
+            x: 4px;
+            y: 4px;
+            width: 34px;
+            height: 34px;
+            border-radius: 17px;
+            background: @linear-gradient(135deg, #2F6BFF 0%, #7C3AED 100%);
+            border-width: 1px;
+            border-color: #BFDBFE66;
+
+            Rectangle {
+                x: 9px;
+                y: 10px;
+                width: 16px;
+                height: 2px;
+                border-radius: 1px;
+                background: #FFFFFF99;
+            }
+            Rectangle {
+                x: 17px;
+                y: 8px;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: #FFFFFF;
+            }
+            Rectangle {
+                x: 9px;
+                y: 16px;
+                width: 16px;
+                height: 2px;
+                border-radius: 1px;
+                background: #FFFFFF99;
+            }
+            Rectangle {
+                x: 11px;
+                y: 14px;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: #FFFFFF;
+            }
+            Rectangle {
+                x: 9px;
+                y: 22px;
+                width: 16px;
+                height: 2px;
+                border-radius: 1px;
+                background: #FFFFFF99;
+            }
+            Rectangle {
+                x: 19px;
+                y: 20px;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: #FFFFFF;
+            }
+        }
+
+        if !root.expanded : TouchArea {
+            mouse-cursor: pointer;
+            changed pressed => {
+                if (self.pressed) {
+                    root.drag_grab_x = self.mouse-x;
+                    root.drag_grab_y = self.mouse-y;
+                    root.drag_start_x = root.bar_x;
+                    root.drag_start_y = root.bar_y;
+                    root.drag_moved = false;
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.bar_x = (root.bar_x + self.mouse-x - root.drag_grab_x) < 6px ? 6px
+                        : ((root.bar_x + self.mouse-x - root.drag_grab_x) > (root.width - floating.width - 6px)
+                            ? root.width - floating.width - 6px
+                            : root.bar_x + self.mouse-x - root.drag_grab_x);
+                    root.bar_y = (root.bar_y + self.mouse-y - root.drag_grab_y) < 6px ? 6px
+                        : ((root.bar_y + self.mouse-y - root.drag_grab_y) > (root.height - floating.height - 6px)
+                            ? root.height - floating.height - 6px
+                            : root.bar_y + self.mouse-y - root.drag_grab_y);
+                    root.drag_moved = root.drag_moved
+                        || root.bar_x > root.drag_start_x + 4px
+                        || root.bar_x < root.drag_start_x - 4px
+                        || root.bar_y > root.drag_start_y + 4px
+                        || root.bar_y < root.drag_start_y - 4px;
+                }
+            }
+            clicked => {
+                if (!root.drag_moved) {
+                    root.expanded = true;
+                }
+            }
+        }
+
+        if root.expanded : TouchArea {
+            mouse-cursor: pointer;
+            changed pressed => {
+                if (self.pressed) {
+                    root.drag_grab_x = self.mouse-x;
+                    root.drag_grab_y = self.mouse-y;
+                    root.drag_start_x = root.bar_x;
+                    root.drag_start_y = root.bar_y;
+                    root.drag_moved = false;
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.bar_x = (root.bar_x + self.mouse-x - root.drag_grab_x) < 6px ? 6px
+                        : ((root.bar_x + self.mouse-x - root.drag_grab_x) > (root.width - floating.width - 6px)
+                            ? root.width - floating.width - 6px
+                            : root.bar_x + self.mouse-x - root.drag_grab_x);
+                    root.bar_y = (root.bar_y + self.mouse-y - root.drag_grab_y) < 6px ? 6px
+                        : ((root.bar_y + self.mouse-y - root.drag_grab_y) > (root.height - floating.height - 6px)
+                            ? root.height - floating.height - 6px
+                            : root.bar_y + self.mouse-y - root.drag_grab_y);
+                    root.drag_moved = root.drag_moved
+                        || root.bar_x > root.drag_start_x + 4px
+                        || root.bar_x < root.drag_start_x - 4px
+                        || root.bar_y > root.drag_start_y + 4px
+                        || root.bar_y < root.drag_start_y - 4px;
+                }
+            }
+        }
+
+        // Clicking the trigger again collapses the toolbar.
+        if root.expanded : TouchArea {
+            x: 4px;
+            y: 4px;
+            width: 34px;
+            height: 34px;
+            mouse-cursor: pointer;
+            clicked => {
+                root.expanded = false;
+            }
+        }
+
+        if root.expanded : HorizontalLayout {
+            padding-left: 46px;
+            padding-right: 10px;
+            spacing: 9px;
+            alignment: start;
+
+            Text {
+                text: root.host_name == ""
+                    ? (root.host_id == "" ? "Remote session" : root.host_id)
+                    : root.host_name;
+                color: #F1F5F9;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+                width: 100px;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.fps_text;
+                color: #93C5FD;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.resolution_text;
+                color: #94A3B8;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: 1px;
+                height: 20px;
+                background: #FFFFFF1A;
+                y: (parent.height - self.height) / 2;
+            }
+
+            Badge {
+                text: root.control_state;
+                tone: root.control_state == "granted" ? #34D399
+                    : root.control_state == "requested" ? #FBBF24
+                    : root.control_state == "denied" || root.control_state == "revoked" ? #F87171
+                    : #94A3B8;
+                fill: root.control_state == "granted" ? #0F2E22
+                    : root.control_state == "requested" ? #2E220C
+                    : root.control_state == "denied" || root.control_state == "revoked" ? #2A1218
+                    : #FFFFFF0D;
+                edge: root.control_state == "granted" ? #1F6B4E
+                    : root.control_state == "requested" ? #6B4E16
+                    : root.control_state == "denied" || root.control_state == "revoked" ? #7F2B3A
+                    : #FFFFFF1A;
+                y: (parent.height - self.height) / 2;
+            }
+
+            FloatingButton {
+                label: "Res: " + root.video_mode_text;
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.cycle_resolution();
+                }
+            }
+
+            if root.control_state == "granted" : FloatingButton {
+                label: "Release control";
+                danger: true;
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.release_control();
+                }
+            }
+
+            if root.control_state != "granted" : FloatingButton {
+                label: root.control_state == "requested"
+                    ? "Requesting..."
+                    : "Request control";
+                primary: true;
+                enabled: root.control_ready
+                    && root.session_state == "connected"
+                    && (root.control_state == "idle"
+                        || root.control_state == "denied"
+                        || root.control_state == "revoked");
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.request_control();
+                }
+            }
+
+            FloatingButton {
+                label: root.joined ? "Disconnect" : "Close";
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.disconnect_session();
+                }
+            }
+        }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    width: 780px;
+    height: 840px;
+    title: "NeoDesk Settings";
+    background: #0A0E14;
+
+    in-out property <bool> connected: false;
+    in-out property <bool> host_enabled: false;
+    in-out property <string> capture_state: "disabled";
+    in-out property <string> input_state: "disabled";
+    in-out property <string> status_message: "";
+    in-out property <string> error_message: "";
+
+    in-out property <string> diag_hostd: "offline";
+    in-out property <string> diag_session_state: "idle";
+    in-out property <string> diag_session_id: "—";
+    in-out property <string> diag_pairing_code: "—";
+    in-out property <string> diag_capture: "disabled";
+    in-out property <string> diag_frames: "0 captured · 0 delivered · 0 pushed";
+    in-out property <string> diag_input: "disabled";
+    in-out property <string> diag_lease: "idle";
+    in-out property <string> diag_error: "";
+    in-out property <bool> screen_permission_granted: false;
+    in-out property <bool> input_permission_granted: false;
+    in-out property <bool> capture_permission_granted: false;
+
+    callback close_settings();
+    callback toggle_host(bool);
+    callback request_permission(string);
+    callback request_input_capture_permission();
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(180deg, #0F1622 0%, #0A0E14 100%);
+    }
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 210px;
+        background: @linear-gradient(180deg, #111B2E 0%, #0A0E1400 100%);
+    }
+
+    VerticalLayout {
+        padding-left: 26px;
+        padding-right: 26px;
+        padding-top: 22px;
+        padding-bottom: 22px;
+        spacing: 16px;
+
+        HorizontalLayout {
+            height: 44px;
+            spacing: 12px;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: "Settings";
+                    color: #F3F7FC;
+                    font-size: 22px;
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: "Hosting configuration and runtime diagnostics";
+                    color: #718096;
+                    font-size: 12px;
+                }
+            }
+
+            ActionButton {
+                label: "Close";
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.close_settings();
+                }
+            }
+        }
+
+        // Hosting controls
+        Rectangle {
+            border-radius: 16px;
+            background: @linear-gradient(135deg, #121924 0%, #0E131C 100%);
+            border-width: 1px;
+            border-color: #202A38;
+
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 16px;
+                padding-bottom: 16px;
+                spacing: 9px;
+
+                Text {
+                    text: "HOSTING";
+                    color: #60A5FA;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 1.5px;
+                }
+
+                Text {
+                    text: "Control whether this device accepts remote sessions and manage the system permissions required for screen capture and input injection.";
+                    color: #94A3B8;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    ActionButton {
+                        label: root.host_enabled ? "Disable hosting" : "Enable hosting";
+                        primary: !root.host_enabled;
+                        enabled: root.connected;
+                        clicked => {
+                            root.toggle_host(!root.host_enabled);
+                        }
+                    }
+
+                    if root.host_enabled && root.capture_state == "permission_denied" : ActionButton {
+                        label: "Grant Screen Recording";
+                        primary: true;
+                        clicked => {
+                            root.request_permission("screen_capture");
+                        }
+                    }
+
+                    if root.host_enabled && root.input_state == "permission_denied" : ActionButton {
+                        label: "Grant Accessibility";
+                        clicked => {
+                            root.request_permission("input");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Permissions
+        Rectangle {
+            border-radius: 16px;
+            background: @linear-gradient(135deg, #121924 0%, #0E131C 100%);
+            border-width: 1px;
+            border-color: #202A38;
+
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 16px;
+                padding-bottom: 14px;
+                spacing: 8px;
+
+                Text {
+                    text: "PERMISSIONS";
+                    color: #F59E0B;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 1.5px;
+                }
+
+                Text {
+                    text: "Missing permissions are requested automatically when hosting or control starts. You can also trigger them here.";
+                    color: #94A3B8;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Screen Recording";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 170px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Capture this device's screen";
+                        color: #7C8BA0;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    Badge {
+                        text: root.screen_permission_granted ? "Granted" : "Not granted";
+                        tone: root.screen_permission_granted ? #34D399 : #FBBF24;
+                        fill: root.screen_permission_granted ? #0F2E22 : #2E220C;
+                        edge: root.screen_permission_granted ? #1F6B4E : #6B4E16;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    if !root.screen_permission_granted : ActionButton {
+                        label: "Request";
+                        primary: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.request_permission("screen_capture");
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Accessibility";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 170px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Inject remote mouse and keyboard input";
+                        color: #7C8BA0;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    Badge {
+                        text: root.input_permission_granted ? "Granted" : "Not granted";
+                        tone: root.input_permission_granted ? #34D399 : #FBBF24;
+                        fill: root.input_permission_granted ? #0F2E22 : #2E220C;
+                        edge: root.input_permission_granted ? #1F6B4E : #6B4E16;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    if !root.input_permission_granted : ActionButton {
+                        label: "Request";
+                        primary: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.request_permission("input");
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Input Monitoring";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 170px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Capture local input while controlling";
+                        color: #7C8BA0;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    Badge {
+                        text: root.capture_permission_granted ? "Granted" : "Not granted";
+                        tone: root.capture_permission_granted ? #34D399 : #FBBF24;
+                        fill: root.capture_permission_granted ? #0F2E22 : #2E220C;
+                        edge: root.capture_permission_granted ? #1F6B4E : #6B4E16;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    if !root.capture_permission_granted : ActionButton {
+                        label: "Request";
+                        primary: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.request_input_capture_permission();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Diagnostics
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 16px;
+            background: @linear-gradient(135deg, #101620 0%, #0C1118 100%);
+            border-width: 1px;
+            border-color: #1E2836;
+
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 16px;
+                padding-bottom: 12px;
+                spacing: 4px;
+
+                Text {
+                    text: "HOSTING STATUS & DIAGNOSTICS";
+                    color: #A78BFA;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 1.5px;
+                }
+
+                Text {
+                    text: "These debug details stay out of the main workspace and are available here when troubleshooting.";
+                    color: #64748B;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 6px;
+                    background: transparent;
+                }
+
+                DiagnosticRow {
+                    label: "hostd";
+                    value: root.diag_hostd;
+                    value_color: root.connected ? #86EFAC : #FCD34D;
+                }
+                DiagnosticRow {
+                    label: "Session state";
+                    value: root.diag_session_state;
+                }
+                DiagnosticRow {
+                    label: "Session ID";
+                    value: root.diag_session_id;
+                }
+                DiagnosticRow {
+                    label: "Pairing code";
+                    value: root.diag_pairing_code;
+                }
+                DiagnosticRow {
+                    label: "Capture";
+                    value: root.diag_capture;
+                }
+                DiagnosticRow {
+                    label: "Frames";
+                    value: root.diag_frames;
+                }
+                DiagnosticRow {
+                    label: "Input";
+                    value: root.diag_input;
+                }
+                DiagnosticRow {
+                    label: "Control lease";
+                    value: root.diag_lease;
+                }
+                if root.diag_error != "" : DiagnosticRow {
+                    label: "Last error";
+                    value: root.diag_error;
+                    value_color: #FCA5A5;
+                }
+                if root.status_message != "" : DiagnosticRow {
+                    label: "Status";
+                    value: root.status_message;
+                }
+            }
+        }
+    }
+}

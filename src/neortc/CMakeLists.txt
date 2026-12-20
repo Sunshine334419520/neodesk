@@ -1,0 +1,172 @@
+cmake_minimum_required(VERSION 3.20)
+project(NeoRtc VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT DEFINED NEODESK_ROOT_DIR)
+  cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH _neodesk_src_dir)
+  cmake_path(GET _neodesk_src_dir PARENT_PATH NEODESK_ROOT_DIR)
+endif()
+
+option(NEORT_C_BUILD_WEBRTC_LIB
+       "Build the NeoRtc library linked against libwebrtc" ON)
+option(NEORT_C_AUTO_FETCH_WEBRTC
+       "Fetch, patch and build the pinned upstream WebRTC as part of the build" ON)
+set(NEORT_C_WEBRTC_DIR "" CACHE PATH
+    "Cache directory for WebRTC source, depot_tools and build artifacts")
+
+if(NOT NEORT_C_WEBRTC_DIR)
+  if(DEFINED ENV{NEORT_C_WEBRTC_DIR} AND NOT "$ENV{NEORT_C_WEBRTC_DIR}" STREQUAL "")
+    set(NEORT_C_WEBRTC_DIR "$ENV{NEORT_C_WEBRTC_DIR}")
+  else()
+    set(NEORT_C_WEBRTC_DIR "${NEODESK_ROOT_DIR}/third_party/webrtc")
+  endif()
+endif()
+
+if(NOT TARGET NeoBase::neobase)
+  add_subdirectory("${NEODESK_ROOT_DIR}/src/neobase" "${CMAKE_CURRENT_BINARY_DIR}/_deps/neobase")
+endif()
+
+if(NEORT_C_BUILD_WEBRTC_LIB)
+  include(cmake/WebRTC.cmake)
+endif()
+
+# Non-WebRTC internal infrastructure, built and tested without libwebrtc.
+add_library(neortc_internal STATIC
+  src/internal/task_queue.cpp
+  src/internal/event_dispatcher.cpp
+  src/internal/signaling_connector.cpp
+  src/internal/validation.cpp
+  src/media/video_frame.cpp
+)
+target_include_directories(neortc_internal
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(neortc_internal PUBLIC NeoBase::neobase)
+if(APPLE)
+  target_link_libraries(neortc_internal PRIVATE
+    "-framework CoreVideo"
+    "-framework CoreFoundation"
+  )
+endif()
+target_compile_features(neortc_internal PUBLIC cxx_std_20)
+
+if(NEORT_C_BUILD_WEBRTC_LIB)
+  add_library(neortc STATIC
+    src/neortc.cpp
+    src/engine/executor_impl.cpp
+    src/engine/frame_converter.cpp
+    src/engine/runtime_impl.cpp
+    src/engine/session_core.cpp
+    src/engine/session_impl.cpp
+    src/engine/data_channel_impl.cpp
+    src/engine/video_track_source.cpp
+    src/engine/remote_video_track_impl.cpp
+  )
+  add_library(NeoRtc::neortc ALIAS neortc)
+  target_include_directories(neortc
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${NEORT_C_WEBRTC_SRC_DIR}"
+      "${NEORT_C_WEBRTC_GEN_DIR}"
+      "${NEORT_C_WEBRTC_SRC_DIR}/third_party/abseil-cpp"
+      "${NEORT_C_WEBRTC_SRC_DIR}/third_party/libyuv/include"
+  )
+  target_link_libraries(neortc
+    PUBLIC NeoBase::neobase
+    PRIVATE neortc_internal "${NEORT_C_WEBRTC_ARTIFACT}"
+  )
+  target_compile_features(neortc PUBLIC cxx_std_20)
+  add_dependencies(neortc neortc_fetch_webrtc)
+
+  # Match the release GN configuration used to build libwebrtc.a so inline
+  # WebRTC header layouts/assertions stay ABI-compatible.
+  target_compile_definitions(neortc PRIVATE
+    NDEBUG
+    WEBRTC_POSIX
+    WEBRTC_HAVE_SCTP
+    WEBRTC_ENABLE_PROTOBUF=1
+    WEBRTC_STRICT_FIELD_TRIALS=0
+    WEBRTC_USE_H264
+    RTC_ENABLE_VP9
+    RTC_ENABLE_H265
+    ABSL_ALLOCATOR_NOTHROW=1
+    WEBRTC_NON_STATIC_TRACE_EVENT_HANDLERS=0
+  )
+  if(APPLE)
+    target_compile_definitions(neortc PRIVATE WEBRTC_MAC)
+    target_compile_options(neortc PRIVATE
+      "-fno-rtti"
+      "-Wno-nullability-completeness"
+      "-Wno-abstract-final-class"
+    )
+    target_link_libraries(neortc PRIVATE
+      "-framework Accelerate"
+      "-framework AudioToolbox"
+      "-framework AVFoundation"
+      "-framework CoreAudio"
+      "-framework CoreFoundation"
+      "-framework CoreGraphics"
+      "-framework CoreMedia"
+      "-framework CoreVideo"
+      "-framework Foundation"
+      "-framework Security"
+      "-framework SystemConfiguration"
+      "-framework VideoToolbox"
+    )
+  elseif(UNIX)
+    target_compile_definitions(neortc PRIVATE WEBRTC_LINUX)
+    target_link_libraries(neortc PRIVATE dl pthread)
+  elseif(WIN32)
+    target_compile_definitions(neortc PRIVATE WEBRTC_WIN)
+    target_link_libraries(neortc PRIVATE winmm ws2_32 secur32 crypt32)
+  endif()
+endif()
+
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  set(_neortc_default_build_tests ON)
+else()
+  set(_neortc_default_build_tests OFF)
+endif()
+option(NEORT_C_BUILD_TESTS "Build NeoRtc tests" ${_neortc_default_build_tests})
+
+if(NEORT_C_BUILD_TESTS)
+  if(NOT TARGET GTest::gtest_main)
+    include("${NEODESK_ROOT_DIR}/cmake/GoogleTestDependency.cmake")
+  endif()
+  include(GoogleTest)
+  enable_testing()
+
+  # These tests link neortc_internal (no libwebrtc), so they do not trigger the WebRTC build.
+  function(neortc_add_gtest target)
+    add_executable(${target} ${ARGN})
+    target_include_directories(${target} PRIVATE include src tests)
+    target_link_libraries(${target} PRIVATE neortc_internal NeoBase::neobase GTest::gtest_main)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    gtest_discover_tests(${target})
+  endfunction()
+
+  neortc_add_gtest(neortc_error_result_test tests/error_result_test.cpp)
+  neortc_add_gtest(neortc_api_smoke_test tests/api_smoke_test.cpp)
+  neortc_add_gtest(neortc_task_queue_test tests/task_queue_test.cpp)
+  neortc_add_gtest(neortc_event_dispatcher_test tests/event_dispatcher_test.cpp)
+  neortc_add_gtest(neortc_video_frame_test tests/video_frame_test.cpp)
+  neortc_add_gtest(neortc_validation_test tests/validation_test.cpp)
+  neortc_add_gtest(neortc_signal_test tests/signal_test.cpp)
+  neortc_add_gtest(neortc_signaling_connector_test tests/signaling_connector_test.cpp)
+  neortc_add_gtest(neortc_state_machine_test tests/state_machine_test.cpp)
+
+  if(NEORT_C_BUILD_WEBRTC_LIB)
+    add_executable(neortc_engine_loopback_test tests/engine_loopback_test.cpp)
+    target_include_directories(neortc_engine_loopback_test PRIVATE
+      include src tests)
+    target_link_libraries(neortc_engine_loopback_test
+      PRIVATE neortc NeoBase::neobase GTest::gtest_main)
+    target_compile_features(neortc_engine_loopback_test PRIVATE cxx_std_20)
+    gtest_discover_tests(neortc_engine_loopback_test)
+  endif()
+endif()

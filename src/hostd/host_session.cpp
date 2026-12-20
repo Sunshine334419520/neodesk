@@ -1,0 +1,1404 @@
+#include "hostd/host_session.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "core/control_lease.h"
+#include "core/session_domain.h"
+#include "hostd/frame_scheduler.h"
+#include "neortc/neortc.h"
+#include "protocol/input_event.h"
+#include "protocol/message.h"
+#include "protocol/payloads.h"
+#include "signaling/control_plane_client.h"
+#include "signaling/signaling_transport.h"
+#include "signaling/websocket_signaling_channel.h"
+
+namespace neodesk::hostd {
+namespace {
+
+using namespace std::chrono_literals;
+
+ipc::Error ToIpcError(const signaling::Error& error) {
+  ipc::ErrorCode code = ipc::ErrorCode::Internal;
+  switch (error.code) {
+    case signaling::ErrorCode::InvalidArgument:
+      code = ipc::ErrorCode::InvalidArgument;
+      break;
+    case signaling::ErrorCode::Timeout:
+      code = ipc::ErrorCode::Timeout;
+      break;
+    case signaling::ErrorCode::Closed:
+      code = ipc::ErrorCode::ConnectionClosed;
+      break;
+    case signaling::ErrorCode::ServerRejected:
+      code = ipc::ErrorCode::RemoteError;
+      break;
+    default:
+      code = ipc::ErrorCode::Internal;
+      break;
+  }
+  return ipc::Error{code, error.message};
+}
+
+ipc::Error ToIpcError(const core::Error& error) {
+  return ipc::Error{ipc::ErrorCode::RemoteError, "core: " + error.message};
+}
+
+core::CapabilitySet ParseCapabilities(
+    const std::vector<std::string>& capabilities) {
+  if (capabilities.empty()) {
+    return core::CapabilitySet::Of(core::Capability::View)
+        .Add(core::Capability::Control);
+  }
+  core::CapabilitySet set;
+  for (const auto& capability : capabilities) {
+    if (capability == "view") {
+      set.Add(core::Capability::View);
+    } else if (capability == "audio") {
+      set.Add(core::Capability::Audio);
+    } else if (capability == "annotate") {
+      set.Add(core::Capability::Annotate);
+    } else if (capability == "control") {
+      set.Add(core::Capability::Control);
+    } else if (capability == "file_transfer") {
+      set.Add(core::Capability::FileTransfer);
+    } else if (capability == "agent_execute") {
+      set.Add(core::Capability::AgentExecute);
+    }
+  }
+  return set;
+}
+
+const char* SessionStateName(neortc::SessionState state) {
+  switch (state) {
+    case neortc::SessionState::Created:
+      return "created";
+    case neortc::SessionState::Connecting:
+      return "connecting";
+    case neortc::SessionState::Connected:
+      return "connected";
+    case neortc::SessionState::Disconnected:
+      return "disconnected";
+    case neortc::SessionState::Failed:
+      return "failed";
+    case neortc::SessionState::Closed:
+      return "closed";
+  }
+  return "unknown";
+}
+
+bool ResolveVideoMode(const std::string& mode, int& width, int& height) {
+  if (mode == "auto" || mode == "1080p") {
+    width = 1920;
+    height = 1080;
+    return true;
+  }
+  if (mode == "720p") {
+    width = 1280;
+    height = 720;
+    return true;
+  }
+  if (mode == "480p") {
+    width = 854;
+    height = 480;
+    return true;
+  }
+  return false;
+}
+
+// Per-controller signaling adapter: sends through the shared host WS channel
+// and only receives signal envelopes originating from its own controller.
+class PeerTextChannel final : public signaling::TextChannel {
+ public:
+  PeerTextChannel(
+      std::shared_ptr<signaling::WebSocketSignalingChannel> channel,
+      std::string peer_id)
+      : channel_(std::move(channel)), peer_id_(std::move(peer_id)) {}
+
+  ~PeerTextChannel() override { Stop(); }
+
+  void Send(std::string_view text) override {
+    if (channel_) {
+      channel_->Send(text);
+    }
+  }
+
+  void Start(MessageHandler on_message) override {
+    bool register_now = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      on_message_ = std::move(on_message);
+      register_now = handler_id_ == 0 && on_message_ && channel_;
+    }
+    if (!register_now) {
+      return;
+    }
+    const int id = channel_->AddSignalHandler(
+        [this](std::string_view text) {
+          auto decoded = protocol::DecodeEnvelope(text);
+          if (!decoded || decoded->from != peer_id_) {
+            return;
+          }
+          MessageHandler handler;
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            handler = on_message_;
+          }
+          if (handler) {
+            handler(text);
+          }
+        });
+    std::lock_guard<std::mutex> lock(mutex_);
+    handler_id_ = id;
+  }
+
+  void Stop() {
+    int id = 0;
+    std::shared_ptr<signaling::WebSocketSignalingChannel> channel;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      id = handler_id_;
+      handler_id_ = 0;
+      on_message_ = nullptr;
+      channel = channel_;
+    }
+    if (id != 0 && channel) {
+      channel->RemoveSignalHandler(id);
+    }
+  }
+
+ private:
+  std::shared_ptr<signaling::WebSocketSignalingChannel> channel_;
+  std::string peer_id_;
+  std::mutex mutex_;
+  MessageHandler on_message_;
+  int handler_id_ = 0;
+};
+
+}  // namespace
+
+struct HostSession::Impl {
+  struct Peer {
+    explicit Peer(std::string peer_id) : id(std::move(peer_id)) {}
+
+    std::string id;
+    std::shared_ptr<neortc::Runtime> runtime;
+    std::shared_ptr<neortc::Session> session;
+    std::shared_ptr<signaling::EnvelopeSignalingTransport> transport;
+    std::shared_ptr<PeerTextChannel> text_channel;
+    neortc::DataChannel* control_channel = nullptr;
+    neortc::DataChannel* input_channel = nullptr;
+    neortc::DataChannel* input_events_channel = nullptr;
+    std::shared_ptr<neortc::VideoPublisher> publisher;
+    std::shared_ptr<FrameScheduler> scheduler;
+    std::vector<neortc::Subscription> subscriptions;
+    std::string state = "connecting";
+  };
+
+  explicit Impl(HostSessionOptions input_options)
+      : options(std::move(input_options)) {}
+
+  ~Impl() {
+    timer_stop_.store(true);
+    timer_cv_.notify_all();
+    if (timer_thread_.joinable()) {
+      timer_thread_.join();
+    }
+    Stop();
+  }
+
+  static void DestroyPeer(const std::shared_ptr<Peer>& peer) {
+    if (!peer) {
+      return;
+    }
+    if (peer->scheduler) {
+      peer->scheduler->SetPublisher(nullptr);
+    }
+    peer->subscriptions.clear();
+    if (peer->session) {
+      peer->session->Close();
+      peer->session.reset();
+    }
+    if (peer->text_channel) {
+      peer->text_channel->Stop();
+      peer->text_channel.reset();
+    }
+    peer->transport.reset();
+    peer->scheduler.reset();
+    peer->publisher.reset();
+    peer->runtime.reset();
+    peer->control_channel = nullptr;
+    peer->input_channel = nullptr;
+    peer->input_events_channel = nullptr;
+  }
+
+  ipc::Result<void> Start() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (running) {
+        return {};
+      }
+      running = true;
+      session_state = "pairing";
+      error.clear();
+      pairing_code.clear();
+      capture_state = "disabled";
+      capture_error.clear();
+      peers_.clear();
+      controller_id.clear();
+    }
+    RequestHostPermissionsIfNeeded();
+    RefreshInputState();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      last_screen_permission_ =
+          options.create_capturer || platform::HasScreenCapturePermission();
+      last_input_permission_ =
+          options.create_injector || platform::HasInputInjectionPermission();
+    }
+    Notify();
+
+    auto control_result =
+        signaling::ControlPlaneClient::FromServerUrl(options.server_url);
+    if (!control_result) {
+      return FailStart(ToIpcError(control_result.error()));
+    }
+    auto created = control_result->CreateSession(
+        options.host_id, options.host_name, {"view", "control"});
+    if (!created) {
+      return FailStart(ToIpcError(created.error()));
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      control_plane =
+          std::make_unique<signaling::ControlPlaneClient>(*control_result);
+      session_id = created->session_id;
+      pairing_code = created->pairing_code;
+      host_token = created->host_token;
+      domain = std::make_unique<core::SessionDomain>(session_id, 30s);
+    }
+    Notify();
+
+    signaling::WebSocketSignalingOptions ws_options;
+    ws_options.ws_url = options.server_url;
+    ws_options.session_id = created->session_id;
+    ws_options.participant_id = options.host_id;
+    ws_options.token = created->host_token;
+    ws_options.role = "host";
+    ws_options.capabilities = {"view", "control"};
+    ws_options.callbacks.on_peer_joined =
+        [this](const signaling::SignalingPeerInfo& peer) {
+          HandlePeerJoined(peer);
+        };
+    ws_options.callbacks.on_peer_left = [this](const std::string& participant) {
+      HandlePeerLeft(participant);
+    };
+    ws_options.callbacks.on_error = [this](const signaling::Error& err) {
+      HandleSignalingError(err);
+    };
+    ws_options.callbacks.on_disconnected = [this]() {
+      HandleSignalingDisconnected();
+    };
+    auto channel_result = signaling::WebSocketSignalingChannel::Connect(
+        std::move(ws_options));
+    if (!channel_result) {
+      return FailStart(ToIpcError(channel_result.error()));
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      signaling_channel = std::move(*channel_result);
+    }
+    StartTimer();
+    Notify();
+    return {};
+  }
+
+  ipc::Result<void> FailStart(ipc::Error failure) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      running = false;
+      session_state = "error";
+      error = failure.message;
+      pairing_code.clear();
+      session_id.clear();
+      domain.reset();
+    }
+    Notify();
+    return failure;
+  }
+
+  void Stop() {
+    std::unique_ptr<platform::ScreenCapturer> capturer;
+    std::map<std::string, std::shared_ptr<Peer>> peers;
+    std::shared_ptr<platform::InputInjector> injector;
+    std::shared_ptr<signaling::WebSocketSignalingChannel> channel;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running && !signaling_channel && peers_.empty() && !capturer_) {
+        return;
+      }
+      running = false;
+      capturer = std::move(capturer_);
+      peers.swap(peers_);
+      injector = injector_;
+      channel = std::move(signaling_channel);
+      domain.reset();
+      controller_id.clear();
+      session_state = "idle";
+      pairing_code.clear();
+      session_id.clear();
+      capture_state = "disabled";
+      capture_error.clear();
+      input_state = "disabled";
+      video_mode_ = "auto";
+      capture_max_width_ = 1920;
+      capture_max_height_ = 1080;
+    }
+    if (capturer) {
+      capturer->Stop();
+    }
+    for (auto& [id, peer] : peers) {
+      (void)id;
+      DestroyPeer(peer);
+    }
+    if (injector) {
+      injector->ReleaseAll();
+    }
+    if (channel) {
+      channel->Close();
+      channel.reset();
+    }
+    Notify();
+  }
+
+  void StartTimer() {
+    if (timer_thread_.joinable()) {
+      return;
+    }
+    timer_stop_.store(false);
+    timer_thread_ = std::thread([this] { TimerLoop(); });
+  }
+
+  void TimerLoop() {
+    std::unique_lock<std::mutex> lock(timer_mutex);
+    while (!timer_stop_.load()) {
+      timer_cv_.wait_for(lock, 500ms, [this] { return timer_stop_.load(); });
+      if (timer_stop_.load()) {
+        break;
+      }
+      lock.unlock();
+      CheckLeaseExpiry();
+      CheckPermissions();
+      lock.lock();
+    }
+  }
+
+  void CheckLeaseExpiry() {
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!domain) {
+        return;
+      }
+      const auto before = domain->Lease();
+      const auto now = std::chrono::steady_clock::now();
+      if (domain->ExpireLeaseIfDue(now)) {
+        SendLeaseRevokeLocked(before.holder, domain->Lease().epoch, "expired");
+        if (injector_) {
+          injector_->ReleaseAll();
+        }
+        changed = true;
+      }
+    }
+    if (changed) {
+      Notify();
+    }
+  }
+
+  ipc::Result<void> Approve() {
+    RequestHostPermissionsIfNeeded();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!domain) {
+        return ipc::Error{ipc::ErrorCode::RemoteError,
+                          "invalid_state: no active session"};
+      }
+      const auto before = domain->Lease();
+      const std::string requester = before.requester;
+      auto approved =
+          domain->ApproveControlRequest(std::chrono::steady_clock::now());
+      if (!approved) {
+        return ToIpcError(approved.error());
+      }
+      SendLeaseGrantLocked(requester, domain->Lease());
+    }
+    Notify();
+    return {};
+  }
+
+  ipc::Result<void> Deny() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!domain) {
+        return ipc::Error{ipc::ErrorCode::RemoteError,
+                          "invalid_state: no active session"};
+      }
+      const auto before = domain->Lease();
+      const std::string requester = before.requester;
+      auto denied = domain->DenyControlRequest();
+      if (!denied) {
+        return ToIpcError(denied.error());
+      }
+      SendLeaseDenyLocked(requester, domain->Lease().epoch);
+    }
+    Notify();
+    return {};
+  }
+
+  ipc::Result<void> Revoke() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!domain) {
+        return ipc::Error{ipc::ErrorCode::RemoteError,
+                          "invalid_state: no active session"};
+      }
+      const auto before = domain->Lease();
+      if (before.state != core::ControlLeaseState::Granted) {
+        return ipc::Error{ipc::ErrorCode::RemoteError,
+                          "invalid_state: control is not granted"};
+      }
+      auto revoked = domain->RevokeControl();
+      if (!revoked) {
+        return ToIpcError(revoked.error());
+      }
+      SendLeaseRevokeLocked(before.holder, domain->Lease().epoch,
+                            "host_revoked");
+      if (injector_) {
+        injector_->ReleaseAll();
+      }
+    }
+    Notify();
+    return {};
+  }
+
+  void RefreshPermissions() {
+    bool should_start_capture = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!injector_) {
+        auto factory = options.create_injector ? options.create_injector
+                                               : platform::CreateInputInjector;
+        auto result = factory();
+        if (result) {
+          injector_ =
+              std::shared_ptr<platform::InputInjector>(std::move(*result));
+        }
+      }
+      if (!injector_) {
+        input_state = "unavailable";
+      } else {
+        input_state = (options.create_injector ||
+                       platform::HasInputInjectionPermission())
+                          ? "ready"
+                          : "permission_denied";
+      }
+      last_screen_permission_ =
+          options.create_capturer || platform::HasScreenCapturePermission();
+      last_input_permission_ =
+          options.create_injector || platform::HasInputInjectionPermission();
+      if (running && !peers_.empty() &&
+          capture_state == "permission_denied" && !capturer_ &&
+          last_screen_permission_) {
+        should_start_capture = true;
+      }
+    }
+    Notify();
+    if (should_start_capture) {
+      StartCapture();
+    }
+  }
+
+  void RequestHostPermissionsIfNeeded() {
+    if (!options.create_capturer &&
+        !platform::HasScreenCapturePermission()) {
+      (void)platform::RequestScreenCapturePermission();
+    }
+    if (!options.create_injector &&
+        !platform::HasInputInjectionPermission()) {
+      (void)platform::RequestInputInjectionPermission();
+    }
+  }
+
+  void CheckPermissions() {
+    bool changed = false;
+    bool should_start_capture = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running) {
+        return;
+      }
+      const bool screen_granted =
+          options.create_capturer || platform::HasScreenCapturePermission();
+      const bool input_granted =
+          options.create_injector || platform::HasInputInjectionPermission();
+      if (screen_granted != last_screen_permission_ ||
+          input_granted != last_input_permission_) {
+        last_screen_permission_ = screen_granted;
+        last_input_permission_ = input_granted;
+        changed = true;
+      }
+      if (!options.create_injector && injector_) {
+        const std::string next =
+            input_granted ? "ready" : "permission_denied";
+        if (next != input_state) {
+          input_state = next;
+          changed = true;
+        }
+      }
+      if (!options.create_capturer && !capturer_ && !peers_.empty() &&
+          capture_state == "permission_denied" && screen_granted) {
+        should_start_capture = true;
+      }
+    }
+    if (should_start_capture) {
+      StartCapture();
+    }
+    if (changed) {
+      Notify();
+    }
+  }
+
+  nlohmann::json Snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    const std::string primary =
+        peers_.empty() ? std::string{} : peers_.begin()->first;
+    nlohmann::json state = {
+        {"session_id", session_id},
+        {"pairing_code", pairing_code},
+        {"session_state", session_state},
+        {"controller_id", primary},
+        {"participants", peers_.size()},
+        {"pending_requester", ""},
+        {"lease_state", "idle"},
+        {"lease_requester", ""},
+        {"lease_holder", ""},
+        {"lease_epoch", 0},
+        {"can_send_input", false},
+        {"error", error},
+        {"input_state", input_state},
+    };
+    if (domain) {
+      const auto now = std::chrono::steady_clock::now();
+      domain->ExpireLeaseIfDue(now);
+      const auto lease = domain->Lease();
+      switch (lease.state) {
+        case core::ControlLeaseState::Idle:
+          state["lease_state"] = "idle";
+          break;
+        case core::ControlLeaseState::Pending:
+          state["lease_state"] = "pending";
+          state["pending_requester"] = lease.requester;
+          state["lease_requester"] = lease.requester;
+          break;
+        case core::ControlLeaseState::Granted:
+          state["lease_state"] = "granted";
+          state["lease_holder"] = lease.holder;
+          state["can_send_input"] = domain->CanSendInput(lease.holder, now);
+          break;
+      }
+      state["lease_epoch"] = lease.epoch;
+    }
+    nlohmann::json capture = {
+        {"state", capture_state},
+        {"width", 0},
+        {"height", 0},
+        {"captured_frames", 0},
+        {"delivered_frames", 0},
+        {"error", capture_error},
+    };
+    if (capturer_) {
+      const auto stats = capturer_->Stats();
+      capture["width"] = stats.width;
+      capture["height"] = stats.height;
+      capture["captured_frames"] = stats.captured_frames;
+      capture["delivered_frames"] = stats.delivered_frames;
+    }
+    std::uint64_t pushed = 0;
+    std::uint64_t replaced = 0;
+    std::uint64_t dropped = 0;
+    for (const auto& [id, peer] : peers_) {
+      (void)id;
+      if (peer && peer->scheduler) {
+        const auto stats = peer->scheduler->stats();
+        pushed += stats.pushed_frames;
+        replaced += stats.replaced_frames;
+        dropped += stats.dropped_frames;
+      }
+    }
+    capture["pushed_frames"] = pushed;
+    capture["replaced_frames"] = replaced;
+    capture["dropped_frames"] = dropped;
+    capture["video_mode"] = video_mode_;
+    state["capture"] = std::move(capture);
+    state["permissions"] = {
+        {"screen_capture",
+         (options.create_capturer || platform::HasScreenCapturePermission())
+             ? "granted"
+             : "denied"},
+        {"input_injection",
+         (options.create_injector || platform::HasInputInjectionPermission())
+             ? "granted"
+             : "denied"},
+    };
+    return state;
+  }
+
+  void Notify() {
+    if (options.on_state_changed) {
+      options.on_state_changed();
+    }
+  }
+
+  void HandleSignalingError(const signaling::Error& signaling_error) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running) {
+        return;
+      }
+      error = signaling_error.message;
+    }
+    Notify();
+  }
+
+  void HandleSignalingDisconnected() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running) {
+        return;
+      }
+      session_state = "disconnected";
+      error = "signaling connection closed";
+    }
+    Notify();
+  }
+
+  void RecomputeSessionStateLocked() {
+    if (!running) {
+      return;
+    }
+    if (peers_.empty()) {
+      session_state = "pairing";
+      return;
+    }
+    bool any_connected = false;
+    bool any_connecting = false;
+    bool any_failed = false;
+    for (const auto& [id, peer] : peers_) {
+      (void)id;
+      if (!peer) {
+        continue;
+      }
+      if (peer->state == "connected") {
+        any_connected = true;
+      } else if (peer->state == "failed") {
+        any_failed = true;
+      } else if (peer->state == "connecting" || peer->state == "created") {
+        any_connecting = true;
+      }
+    }
+    if (any_connected) {
+      session_state = "connected";
+    } else if (any_connecting) {
+      session_state = "connecting";
+    } else if (any_failed) {
+      session_state = "failed";
+    } else {
+      session_state = "connecting";
+    }
+  }
+
+  void HandlePeerJoined(const signaling::SignalingPeerInfo& peer) {
+    if (peer.role != "controller") {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running || !domain) {
+        return;
+      }
+      if (peers_.find(peer.participant) != peers_.end()) {
+        return;
+      }
+      core::Participant participant;
+      participant.id = peer.participant;
+      participant.display_name = "Controller";
+      participant.role = core::Role::Controller;
+      participant.capabilities = ParseCapabilities(peer.capabilities);
+      participant.connected = true;
+      auto added = domain->AddParticipant(participant);
+      if (!added) {
+        return;
+      }
+      peers_[peer.participant] = std::make_shared<Peer>(peer.participant);
+      if (controller_id.empty()) {
+        controller_id = peer.participant;
+      }
+      error.clear();
+      RecomputeSessionStateLocked();
+    }
+    Notify();
+    StartControllerSession(peer.participant);
+  }
+
+  void StartControllerSession(const std::string& controller) {
+    auto runtime_result = neortc::Runtime::Create(neortc::RuntimeConfig{});
+    if (!runtime_result) {
+      SetSessionError("failed to create RTC runtime: " +
+                      runtime_result.error().message);
+      RemovePeer(controller);
+      return;
+    }
+    auto peer = std::make_shared<Peer>(controller);
+    peer->runtime = std::shared_ptr<neortc::Runtime>(std::move(*runtime_result));
+
+    neortc::SessionConfig config;
+    config.profile = neortc::Profile::RemoteDesktop;
+    auto session_result = peer->runtime->CreateSession(config);
+    if (!session_result) {
+      SetSessionError("failed to create RTC session: " +
+                      session_result.error().message);
+      DestroyPeer(peer);
+      RemovePeer(controller);
+      return;
+    }
+    peer->session = std::shared_ptr<neortc::Session>(std::move(*session_result));
+
+    neortc::DataChannelOptions reliable;
+    neortc::DataChannelOptions unreliable;
+    unreliable.ordered = false;
+    unreliable.max_retransmits = 0;
+    auto control_result =
+        peer->session->CreateDataChannel("control", reliable);
+    auto input_result =
+        peer->session->CreateDataChannel("input", unreliable);
+    auto input_events_result =
+        peer->session->CreateDataChannel("input-events", reliable);
+    if (!control_result || !input_result || !input_events_result) {
+      const std::string why =
+          !control_result
+              ? control_result.error().message
+              : (!input_result ? input_result.error().message
+                               : input_events_result.error().message);
+      SetSessionError("failed to create data channels: " + why);
+      DestroyPeer(peer);
+      RemovePeer(controller);
+      return;
+    }
+    peer->control_channel = *control_result;
+    peer->input_channel = *input_result;
+    peer->input_events_channel = *input_events_result;
+
+    neortc::VideoPublishOptions publish_options;
+    publish_options.codec = neortc::Codec::H264;
+    publish_options.screen_content = true;
+    publish_options.max_bitrate_kbps = 4000;
+    publish_options.max_framerate = 30;
+    auto publisher_result = peer->session->PublishVideo(publish_options);
+    if (!publisher_result) {
+      SetSessionError("failed to publish video: " +
+                      publisher_result.error().message);
+      DestroyPeer(peer);
+      RemovePeer(controller);
+      return;
+    }
+    peer->publisher =
+        std::shared_ptr<neortc::VideoPublisher>(std::move(*publisher_result));
+    peer->scheduler = std::make_shared<FrameScheduler>();
+    peer->scheduler->SetPublisher(peer->publisher);
+
+    std::shared_ptr<signaling::WebSocketSignalingChannel> channel;
+    std::string current_session;
+    std::string host_id;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      channel = signaling_channel;
+      current_session = session_id;
+      host_id = options.host_id;
+    }
+    if (!channel) {
+      SetSessionError("signaling channel is not connected");
+      DestroyPeer(peer);
+      RemovePeer(controller);
+      return;
+    }
+    peer->text_channel = std::make_shared<PeerTextChannel>(channel, controller);
+    peer->transport = std::make_shared<signaling::EnvelopeSignalingTransport>(
+        *peer->text_channel,
+        signaling::SignalingContext{current_session, host_id, controller},
+        [this, controller](const protocol::Error& err) {
+          (void)controller;
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            error = err.message;
+          }
+          Notify();
+        });
+
+    peer->subscriptions.push_back(peer->session->OnStateChanged(
+        [this, controller](neortc::SessionState state) {
+          HandlePeerState(controller, state);
+        }));
+    peer->subscriptions.push_back(
+        peer->session->OnError([this](const neortc::Error& err) {
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            error = err.message;
+          }
+          Notify();
+        }));
+    peer->subscriptions.push_back(peer->control_channel->OnOpen(
+        [this, controller]() { SendCurrentVideoConfigToPeer(controller); }));
+    peer->subscriptions.push_back(peer->control_channel->OnMessage(
+        [this, controller](std::span<const std::uint8_t> data) {
+          HandleControlMessage(controller, data);
+        }));
+    peer->subscriptions.push_back(peer->input_channel->OnMessage(
+        [this, controller](std::span<const std::uint8_t> data) {
+          HandleInputMessage(controller, data);
+        }));
+    peer->subscriptions.push_back(peer->input_events_channel->OnMessage(
+        [this, controller](std::span<const std::uint8_t> data) {
+          HandleInputMessage(controller, data);
+        }));
+
+    std::shared_ptr<Peer> installed;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      auto it = peers_.find(controller);
+      if (running && it != peers_.end() && it->second &&
+          !it->second->session) {
+        peer->state = "connecting";
+        it->second = peer;
+        installed = peer;
+        RecomputeSessionStateLocked();
+      }
+    }
+    if (!installed) {
+      DestroyPeer(peer);
+      return;
+    }
+    Notify();
+    auto connected =
+        installed->session->Connect(*installed->transport,
+                                    neortc::SignalingRole::Offerer);
+    if (!connected) {
+      SetSessionError("failed to connect signaling: " +
+                      connected.error().message);
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        installed->state = "failed";
+        RecomputeSessionStateLocked();
+      }
+      Notify();
+      return;
+    }
+    StartCapture();
+  }
+
+  void RemovePeer(const std::string& controller) {
+    std::shared_ptr<Peer> peer;
+    std::unique_ptr<platform::ScreenCapturer> capturer;
+    std::shared_ptr<platform::InputInjector> injector;
+    bool release = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      auto it = peers_.find(controller);
+      if (it == peers_.end()) {
+        return;
+      }
+      peer = std::move(it->second);
+      peers_.erase(it);
+      if (domain) {
+        const auto lease = domain->Lease();
+        release = (lease.state == core::ControlLeaseState::Pending &&
+                   lease.requester == controller) ||
+                  (lease.state == core::ControlLeaseState::Granted &&
+                   lease.holder == controller);
+        (void)domain->RemoveParticipant(controller);
+      }
+      controller_id = peers_.empty() ? std::string{} : peers_.begin()->first;
+      if (peers_.empty()) {
+        capturer = std::move(capturer_);
+        capture_state = "disabled";
+        capture_error.clear();
+      }
+      RecomputeSessionStateLocked();
+      injector = injector_;
+    }
+    if (capturer) {
+      capturer->Stop();
+    }
+    if (release && injector) {
+      injector->ReleaseAll();
+    }
+    DestroyPeer(peer);
+    Notify();
+  }
+
+  void HandlePeerLeft(const std::string& participant) {
+    RemovePeer(participant);
+  }
+
+  void HandlePeerState(const std::string& controller,
+                       neortc::SessionState state) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running) {
+        return;
+      }
+      auto it = peers_.find(controller);
+      if (it == peers_.end() || !it->second) {
+        return;
+      }
+      it->second->state = SessionStateName(state);
+      RecomputeSessionStateLocked();
+    }
+    Notify();
+  }
+
+  void SetSessionError(std::string message) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      error = std::move(message);
+    }
+    Notify();
+  }
+
+  void StartCapture() {
+    int max_width = 1920;
+    int max_height = 1080;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running || capturer_ || peers_.empty()) {
+        return;
+      }
+      max_width = capture_max_width_;
+      max_height = capture_max_height_;
+    }
+    if (!options.create_capturer && !platform::HasScreenCapturePermission()) {
+      platform::RequestScreenCapturePermission();
+    }
+    if (!options.create_capturer && !platform::HasScreenCapturePermission()) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (running) {
+          capture_state = "permission_denied";
+          capture_error = "Screen Recording permission is required";
+        }
+      }
+      Notify();
+      return;
+    }
+    auto factory = options.create_capturer ? options.create_capturer
+                                           : platform::CreateScreenCapturer;
+    auto capturer_result = factory();
+    if (!capturer_result) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        capture_state = "failed";
+        capture_error = capturer_result.error().message;
+      }
+      Notify();
+      return;
+    }
+    std::unique_ptr<platform::ScreenCapturer> capturer =
+        std::move(*capturer_result);
+    platform::ScreenCaptureConfig capture_config;
+    capture_config.max_width = max_width;
+    capture_config.max_height = max_height;
+    capture_config.max_fps = 30;
+    capture_config.pixel_format = platform::ScreenFrameFormat::Nv12;
+    auto started = capturer->Start(
+        capture_config,
+        [this](const platform::ScreenFrame& frame) {
+          HandleCapturedFrame(frame);
+        },
+        [this](const platform::ScreenCaptureError& err) {
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            capture_state = "failed";
+            capture_error = err.message;
+          }
+          Notify();
+        });
+    if (!started) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        capture_state =
+            started.error().code ==
+                    platform::ScreenCaptureErrorCode::PermissionDenied
+                ? "permission_denied"
+                : "failed";
+        capture_error = started.error().message;
+      }
+      Notify();
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running || peers_.empty() || capturer_) {
+        capturer->Stop();
+        return;
+      }
+      capturer_ = std::move(capturer);
+      capture_state = "running";
+      capture_error.clear();
+    }
+    Notify();
+  }
+
+  void HandleCapturedFrame(const platform::ScreenFrame& frame) {
+    std::vector<std::shared_ptr<FrameScheduler>> schedulers;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running) {
+        return;
+      }
+      for (const auto& [id, peer] : peers_) {
+        (void)id;
+        if (peer && peer->scheduler) {
+          schedulers.push_back(peer->scheduler);
+        }
+      }
+    }
+    if (schedulers.empty()) {
+      return;
+    }
+    neortc::NativeVideoBuffer native;
+    native.type = "cvpixelbuffer";
+    native.handle = frame.native_handle;
+    native.ownership = frame.buffer_ref;
+    native.width = frame.width;
+    native.height = frame.height;
+    native.format = frame.format == platform::ScreenFrameFormat::Nv12
+                        ? neortc::PixelFormat::NV12
+                        : neortc::PixelFormat::BGRA;
+    native.timestamp = frame.timestamp;
+    auto video_frame = neortc::VideoFrame::FromNative(native);
+    if (!video_frame) {
+      return;
+    }
+    for (const auto& scheduler : schedulers) {
+      scheduler->Submit(*video_frame);
+    }
+  }
+
+  void HandleControlMessage(const std::string& peer_id,
+                            std::span<const std::uint8_t> data) {
+    const std::string text(reinterpret_cast<const char*>(data.data()),
+                           data.size());
+    auto decoded = protocol::DecodeEnvelope(text);
+    if (!decoded) {
+      return;
+    }
+    bool notify = false;
+    bool restart_capture = false;
+    bool request_host_permissions = false;
+    std::unique_ptr<platform::ScreenCapturer> old_capturer;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!domain || peers_.find(peer_id) == peers_.end()) {
+        return;
+      }
+      if (!decoded->session.empty() && decoded->session != session_id) {
+        return;
+      }
+      if (!decoded->from.empty() && decoded->from != peer_id) {
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (decoded->type == protocol::kTypeLeaseRequest) {
+        if (domain->RequestControl(peer_id, now)) {
+          notify = true;
+          request_host_permissions = true;
+        } else {
+          const auto lease = domain->Lease();
+          if (lease.state != core::ControlLeaseState::Idle) {
+            // Lease is busy or pending someone else: tell the requester so it
+            // does not stay stuck in "requesting" state.
+            SendLeaseDenyLocked(peer_id, lease.epoch);
+          }
+        }
+      } else if (decoded->type == protocol::kTypeLeaseRelease) {
+        if (domain->ReleaseControl(peer_id, now)) {
+          const auto snapshot = domain->Lease();
+          SendLeaseRevokeLocked(peer_id, snapshot.epoch, "released");
+          if (injector_) {
+            injector_->ReleaseAll();
+          }
+          notify = true;
+        }
+      } else if (decoded->type == protocol::kTypeLeaseRenew) {
+        if (domain->RenewControl(peer_id, now)) {
+          SendLeaseGrantLocked(peer_id, domain->Lease());
+          notify = true;
+        }
+      } else if (decoded->type == protocol::kTypeVideoConfig) {
+        auto payload = protocol::ParseVideoConfigPayload(decoded->payload);
+        if (payload) {
+          int width = 0;
+          int height = 0;
+          if (ResolveVideoMode(payload->mode, width, height)) {
+            video_mode_ = payload->mode;
+            if (width != capture_max_width_ ||
+                height != capture_max_height_) {
+              capture_max_width_ = width;
+              capture_max_height_ = height;
+              if (running && !peers_.empty() && capturer_) {
+                old_capturer = std::move(capturer_);
+                capture_state = "disabled";
+                restart_capture = true;
+              }
+            }
+            for (const auto& [id, peer] : peers_) {
+              (void)peer;
+              SendVideoConfigToPeerLocked(id, video_mode_);
+            }
+            notify = true;
+          }
+        }
+      }
+    }
+    if (old_capturer) {
+      old_capturer->Stop();
+    }
+    if (restart_capture) {
+      StartCapture();
+    }
+    if (request_host_permissions) {
+      RequestHostPermissionsIfNeeded();
+      CheckPermissions();
+    }
+    if (notify) {
+      Notify();
+    }
+  }
+
+  void HandleInputMessage(const std::string& peer_id,
+                          std::span<const std::uint8_t> data) {
+    auto decoded = protocol::DecodeInputEvent(data);
+    if (!decoded) {
+      return;
+    }
+    std::shared_ptr<platform::InputInjector> injector;
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!domain || peers_.find(peer_id) == peers_.end()) {
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (!domain->CanSendInput(peer_id, now)) {
+        const auto before = domain->Lease();
+        if (domain->ExpireLeaseIfDue(now)) {
+          SendLeaseRevokeLocked(before.holder, domain->Lease().epoch,
+                                "expired");
+          if (injector_) {
+            injector_->ReleaseAll();
+          }
+          notify = true;
+        }
+      } else {
+        injector = injector_;
+      }
+    }
+    if (notify) {
+      Notify();
+    }
+    if (!injector) {
+      return;
+    }
+    const auto& event = *decoded;
+    switch (event.type) {
+      case protocol::InputEventType::MouseMove:
+        (void)injector->InjectMouseMove(event.x, event.y, event.modifiers,
+                                        event.buttons);
+        break;
+      case protocol::InputEventType::MouseButtonDown:
+      case protocol::InputEventType::MouseButtonUp:
+        (void)injector->InjectMouseButton(
+            event.type == protocol::InputEventType::MouseButtonDown,
+            static_cast<platform::MouseButton>(
+                static_cast<std::uint8_t>(event.button)),
+            event.x, event.y, event.modifiers, event.buttons);
+        break;
+      case protocol::InputEventType::MouseWheel:
+        (void)injector->InjectMouseWheel(event.wheel_delta_x,
+                                         event.wheel_delta_y, event.x, event.y,
+                                         event.modifiers, event.buttons);
+        break;
+      case protocol::InputEventType::KeyDown:
+      case protocol::InputEventType::KeyUp:
+        (void)injector->InjectKey(
+            event.type == protocol::InputEventType::KeyDown, event.key_code,
+            event.text_codepoint, event.modifiers);
+        break;
+    }
+  }
+
+  void RefreshInputState() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!injector_) {
+      auto factory = options.create_injector ? options.create_injector
+                                             : platform::CreateInputInjector;
+      auto result = factory();
+      if (result) {
+        injector_ =
+            std::shared_ptr<platform::InputInjector>(std::move(*result));
+      }
+    }
+    if (!injector_) {
+      input_state = "unavailable";
+      return;
+    }
+    input_state = (options.create_injector ||
+                   platform::HasInputInjectionPermission())
+                      ? "ready"
+                      : "permission_denied";
+  }
+
+  void SendControlEnvelopeLocked(const std::string& peer_id,
+                                 const std::string& type,
+                                 const nlohmann::json& payload) {
+    auto it = peers_.find(peer_id);
+    if (it == peers_.end() || !it->second ||
+        !it->second->control_channel) {
+      return;
+    }
+    protocol::Envelope envelope;
+    envelope.type = type;
+    envelope.session = session_id;
+    envelope.from = options.host_id;
+    envelope.to = peer_id;
+    envelope.payload = payload;
+    const std::string encoded = protocol::EncodeEnvelope(envelope);
+    (void)it->second->control_channel->Send(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(encoded.data()),
+        encoded.size()));
+  }
+
+  void SendVideoConfigToPeerLocked(const std::string& peer_id,
+                                   const std::string& mode) {
+    protocol::VideoConfigPayload payload;
+    payload.mode = mode;
+    SendControlEnvelopeLocked(peer_id,
+                              std::string(protocol::kTypeVideoConfig),
+                              protocol::ToJson(payload));
+  }
+
+  void SendCurrentVideoConfigToPeer(const std::string& peer_id) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!running || peers_.find(peer_id) == peers_.end()) {
+      return;
+    }
+    SendVideoConfigToPeerLocked(peer_id, video_mode_);
+  }
+
+  void SendLeaseGrantLocked(const std::string& peer_id,
+                            const core::LeaseSnapshot& snapshot) {
+    protocol::LeaseGrantPayload payload;
+    payload.holder = snapshot.holder;
+    payload.epoch = snapshot.epoch;
+    payload.ttl_ms = static_cast<std::uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            domain->LeaseTtl())
+            .count());
+    SendControlEnvelopeLocked(peer_id,
+                              std::string(protocol::kTypeLeaseGrant),
+                              protocol::ToJson(payload));
+  }
+
+  void SendLeaseDenyLocked(const std::string& peer_id, std::uint64_t epoch) {
+    protocol::LeaseEpochPayload payload{epoch};
+    SendControlEnvelopeLocked(peer_id,
+                              std::string(protocol::kTypeLeaseDeny),
+                              protocol::ToJson(payload));
+  }
+
+  void SendLeaseRevokeLocked(const std::string& peer_id, std::uint64_t epoch,
+                             const std::string& reason) {
+    protocol::LeaseRevokePayload payload{epoch, reason};
+    SendControlEnvelopeLocked(peer_id,
+                              std::string(protocol::kTypeLeaseRevoke),
+                              protocol::ToJson(payload));
+  }
+
+  HostSessionOptions options;
+  mutable std::mutex mutex;
+  bool running = false;
+  std::string session_id;
+  std::string pairing_code;
+  std::string host_token;
+  std::string controller_id;
+  std::string session_state = "idle";
+  std::string error;
+  std::string capture_state = "disabled";
+  std::string capture_error;
+  std::string input_state = "disabled";
+  std::string video_mode_ = "auto";
+  int capture_max_width_ = 1920;
+  int capture_max_height_ = 1080;
+  bool last_screen_permission_ = false;
+  bool last_input_permission_ = false;
+
+  std::unique_ptr<signaling::ControlPlaneClient> control_plane;
+  std::shared_ptr<signaling::WebSocketSignalingChannel> signaling_channel;
+  std::unique_ptr<core::SessionDomain> domain;
+  std::map<std::string, std::shared_ptr<Peer>> peers_;
+  std::unique_ptr<platform::ScreenCapturer> capturer_;
+  std::shared_ptr<platform::InputInjector> injector_;
+
+  std::atomic<bool> timer_stop_{false};
+  std::mutex timer_mutex;
+  std::condition_variable timer_cv_;
+  std::thread timer_thread_;
+};
+
+std::unique_ptr<HostSession> HostSession::Create(HostSessionOptions options) {
+  return std::unique_ptr<HostSession>(
+      new HostSession(std::make_unique<Impl>(std::move(options))));
+}
+
+HostSession::HostSession(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
+HostSession::~HostSession() = default;
+
+ipc::Result<void> HostSession::Start() { return impl_->Start(); }
+
+void HostSession::Stop() { impl_->Stop(); }
+
+ipc::Result<void> HostSession::Approve() { return impl_->Approve(); }
+
+ipc::Result<void> HostSession::Deny() { return impl_->Deny(); }
+
+ipc::Result<void> HostSession::Revoke() { return impl_->Revoke(); }
+
+nlohmann::json HostSession::Snapshot() const { return impl_->Snapshot(); }
+
+void HostSession::RefreshPermissions() { impl_->RefreshPermissions(); }
+
+}  // namespace neodesk::hostd
