@@ -1,6 +1,5 @@
 add_library(neodesk_ipc STATIC
   framing.cpp
-  local_socket.cpp
   channel.cpp
   messages.cpp
   handshake.cpp
@@ -9,6 +8,15 @@ add_library(neodesk_ipc STATIC
   server.cpp
   endpoint_paths.cpp
 )
+if(WIN32)
+  target_sources(neodesk_ipc PRIVATE
+    local_socket_win.cpp
+    win_security.cpp
+  )
+  target_link_libraries(neodesk_ipc PUBLIC advapi32 bcrypt)
+else()
+  target_sources(neodesk_ipc PRIVATE local_socket.cpp)
+endif()
 add_library(Neodesk::ipc ALIAS neodesk_ipc)
 target_include_directories(neodesk_ipc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(neodesk_ipc PUBLIC Neodesk::protocol NeoBase::neobase)

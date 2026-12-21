@@ -7,6 +7,9 @@
 #include <string>
 #include <thread>
 
+#if defined(_WIN32)
+#include "platform/windows/win_util.h"
+#endif
 #include "hostd/hostd_service.h"
 #include "ipc/endpoint_paths.h"
 #include "observability/logging.h"
@@ -26,6 +29,9 @@ void PrintUsage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#endif
   neodesk::observability::LoggingOptions logging;
   logging.process_name = "hostd";
   logging.log_dir = neodesk::observability::DefaultLogDirectory("hostd");

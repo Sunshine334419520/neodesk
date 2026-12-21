@@ -10,8 +10,8 @@
 
 namespace neodesk::ipc {
 
-// POSIX local socket (Unix domain stream socket) wrapper for same-machine IPC.
-// Windows named pipe implementation will be added later behind the same API.
+// Local stream socket wrapper for same-machine IPC. POSIX uses Unix domain
+// sockets; Windows uses named pipes with a same-user ACL.
 
 class LocalConnection {
  public:
@@ -39,11 +39,20 @@ class LocalConnection {
                            std::chrono::milliseconds write_timeout);
 
  private:
+#if defined(_WIN32)
+  struct Impl;
+  explicit LocalConnection(std::unique_ptr<Impl> impl);
+  friend class LocalEndpoint;
+
+  std::unique_ptr<Impl> impl_;
+  std::mutex write_mutex_;
+#else
   explicit LocalConnection(int fd) : fd_(fd) {}
   friend class LocalEndpoint;
 
   int fd_ = -1;
   std::mutex write_mutex_;
+#endif
 };
 
 class LocalEndpoint {
@@ -66,11 +75,19 @@ class LocalEndpoint {
   const std::string& path() const noexcept { return path_; }
 
  private:
+#if defined(_WIN32)
+  struct Impl;
+  LocalEndpoint(std::unique_ptr<Impl> impl, std::string path);
+
+  std::unique_ptr<Impl> impl_;
+  std::string path_;
+#else
   LocalEndpoint(int fd, std::string path)
       : fd_(fd), path_(std::move(path)) {}
 
   int fd_ = -1;
   std::string path_;
+#endif
 };
 
 }  // namespace neodesk::ipc

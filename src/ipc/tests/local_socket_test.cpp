@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <chrono>
 #include <filesystem>
@@ -13,6 +17,14 @@
 
 namespace {
 
+int TestProcessId() {
+#if defined(_WIN32)
+  return ::_getpid();
+#else
+  return ::getpid();
+#endif
+}
+
 using neodesk::ipc::Channel;
 using neodesk::ipc::ErrorCode;
 using neodesk::ipc::LocalConnection;
@@ -21,7 +33,7 @@ using neodesk::protocol::Envelope;
 
 std::string TempSocketPath(const char* name) {
   return (std::filesystem::temp_directory_path() /
-          (std::string("neodesk-test-") + std::to_string(::getpid()) + "-" +
+          (std::string("neodesk-test-") + std::to_string(TestProcessId()) + "-" +
            name))
       .string();
 }

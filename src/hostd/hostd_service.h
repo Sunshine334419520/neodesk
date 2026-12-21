@@ -79,12 +79,14 @@ class HostdService {
   ipc::JsonResult HandleRequestPermission(const nlohmann::json& params);
   ipc::JsonResult HandleDiagnosticsSetEnabled(const nlohmann::json& params);
   ipc::JsonResult HandleDiagnosticsSnapshot(const nlohmann::json& params);
+  ipc::JsonResult HandleSetVideoPreferences(const nlohmann::json& params);
   void OnHostSessionChanged();
 
   Options options_;
   std::unique_ptr<ipc::IpcServer> server_;
   std::mutex mutex_;
   bool enabled_ = false;
+  bool hardware_encoder_ = true;
   std::unique_ptr<core::SessionDomain> session_;
   std::uint64_t next_session_number_ = 1;
   std::unique_ptr<platform::ScreenCapturer> capturer_;

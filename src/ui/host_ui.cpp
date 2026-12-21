@@ -31,6 +31,10 @@
 void* NeoSlintAppKitViewRaw(slint::Window* window);
 bool NeoSlintConfigureWindow(slint::Window* window, bool dark, bool resizable);
 void NeoSlintFocusWindow(slint::Window* window);
+#elif defined(_WIN32)
+void* NeoSlintWin32HwndRaw(slint::Window* window);
+bool NeoSlintConfigureWindow(slint::Window* window, bool dark, bool resizable);
+void NeoSlintFocusWindow(slint::Window* window);
 #endif
 
 namespace neodesk::ui {
@@ -255,6 +259,12 @@ void ApplySettingsJson(SettingsWindow& window, const nlohmann::json& state) {
   window.set_diag_input(slint::SharedString(input_state));
   window.set_diag_lease(slint::SharedString(lease_summary));
   window.set_diag_error(slint::SharedString(error));
+  bool hardware_encoder = true;
+  if (state.is_object() && state.contains("video") &&
+      state["video"].is_object()) {
+    hardware_encoder = state["video"].value("hardware_encoder", true);
+  }
+  window.set_hardware_encoder(hardware_encoder);
 }
 
 std::int64_t JsonInt64(const nlohmann::json& object, const char* key) {
@@ -810,6 +820,7 @@ struct HostUi::Impl {
   bool stopped = false;
   bool main_window_configured = false;
   bool capture_permission_requested_ = false;
+  bool hardware_decoder_ = true;
   int settings_refresh_ticks_ = 0;
   bool first_frame_logged_ = false;
   std::chrono::steady_clock::time_point last_fps_sample_{};
@@ -869,13 +880,14 @@ struct HostUi::Impl {
         window->get_connected() ? "connected" : "offline"));
     settings_ui->window->set_capture_permission_granted(
         platform::HasInputCapturePermission());
+    settings_ui->window->set_hardware_decoder(hardware_decoder_);
   }
 
   void ConfigureSettingsWindowIfNeeded() {
     if (!settings_ui || settings_ui->configured) {
       return;
     }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     if (NeoSlintConfigureWindow(&settings_ui->window->window(), true, false)) {
       settings_ui->configured = true;
     }
@@ -888,7 +900,7 @@ struct HostUi::Impl {
     if (!diagnostics_ui || diagnostics_ui->configured) {
       return;
     }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     if (NeoSlintConfigureWindow(&diagnostics_ui->window->window(), true,
                                 false)) {
       diagnostics_ui->configured = true;
@@ -999,7 +1011,7 @@ struct HostUi::Impl {
   void OpenDiagnostics(const std::string& role) {
     if (diagnostics_ui) {
       if (diagnostics_ui->role == role) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
         NeoSlintFocusWindow(&diagnostics_ui->window->window());
 #endif
         return;
@@ -1029,7 +1041,7 @@ struct HostUi::Impl {
                         {{"role", role}});
     diagnostics_ui->window->show();
     ConfigureDiagnosticsWindowIfNeeded();
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     NeoSlintFocusWindow(&diagnostics_ui->window->window());
 #endif
     if (role == "host") {
@@ -1070,6 +1082,14 @@ struct HostUi::Impl {
         UpdateSettingsState();
       });
       sw->on_open_diagnostics([this]() { OpenDiagnostics("host"); });
+      sw->on_set_hardware_encoder([this](bool enabled) {
+        CallAsync("host.set_video_preferences",
+                  {{"hardware_encoder", enabled}});
+      });
+      sw->on_set_hardware_decoder([this](bool enabled) {
+        hardware_decoder_ = enabled;
+        UpdateSettingsState();
+      });
       settings_ui = std::make_unique<SettingsUi>(sw);
       settings_ui->window->show();
     } else {
@@ -1077,7 +1097,7 @@ struct HostUi::Impl {
     }
     ConfigureSettingsWindowIfNeeded();
     UpdateSettingsState();
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     NeoSlintFocusWindow(&settings_ui->window->window());
 #endif
   }
@@ -1117,7 +1137,7 @@ struct HostUi::Impl {
     if (main_window_configured) {
       return;
     }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     if (NeoSlintConfigureWindow(&window->window(), true, false)) {
       main_window_configured = true;
     }
@@ -1130,7 +1150,7 @@ struct HostUi::Impl {
     if (!session_ui || session_ui->configured) {
       return;
     }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     if (NeoSlintConfigureWindow(&session_ui->window->window(), true, true)) {
       session_ui->configured = true;
     }
@@ -1146,10 +1166,14 @@ struct HostUi::Impl {
     }
 #if defined(__APPLE__)
     void* view = NeoSlintAppKitViewRaw(&session_ui->window->window());
+#elif defined(_WIN32)
+    void* view = NeoSlintWin32HwndRaw(&session_ui->window->window());
+#else
+    void* view = nullptr;
+#endif
     if (view && session_ui->video_surface->Attach(view)) {
       session_ui->video_attached = true;
     }
-#endif
   }
 
   void DetachSessionVideo() {
@@ -1190,6 +1214,13 @@ struct HostUi::Impl {
     if (session_ui) {
       input_capture->SetTargetWindow(
           NeoSlintAppKitViewRaw(&session_ui->window->window()));
+    } else {
+      input_capture->SetTargetWindow(nullptr);
+    }
+#elif defined(_WIN32)
+    if (session_ui) {
+      input_capture->SetTargetWindow(
+          NeoSlintWin32HwndRaw(&session_ui->window->window()));
     } else {
       input_capture->SetTargetWindow(nullptr);
     }
@@ -1416,7 +1447,7 @@ struct HostUi::Impl {
     if (!session_ui) {
       return;
     }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     NeoSlintFocusWindow(&session_ui->window->window());
 #else
     session_ui->window->show();
@@ -1437,6 +1468,7 @@ struct HostUi::Impl {
     session_options.pairing_code = session_ui->pairing_code;
     session_options.participant_id = "controller-" + std::to_string(options.pid);
     session_options.display_name = "NeoDesk Controller";
+    session_options.hardware_decoder = hardware_decoder_;
     session_options.video_sink = session_ui->video_sink.get();
     session_options.on_state_changed = [weak_session, weak_main,
                                         weak_holder]() {

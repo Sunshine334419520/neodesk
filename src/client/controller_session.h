@@ -17,6 +17,9 @@ struct ControllerSessionOptions {
   std::string pairing_code;
   std::string participant_id = "controller";
   std::string display_name = "NeoDesk Controller";
+  // Prefer VideoToolbox/Media Foundation H.264 decoding; falls back to the
+  // software decoder when hardware initialization fails.
+  bool hardware_decoder = true;
   neortc::VideoSink* video_sink = nullptr;
   std::function<void()> on_state_changed;
 };

@@ -1,8 +1,8 @@
 # 屏幕采集（Screen Capture）
 
-> 状态：macOS v0 已实现（ScreenCaptureKit）· 记录于 2026-12-20
+> 状态：macOS（ScreenCaptureKit）与 Windows（DXGI Desktop Duplication）已实现 · 记录于 2026-12-20
 >
-> 接口：`src/platform/screen_capture.h`；实现：`src/platform/macos/screen_capture_screencapturekit.mm`。
+> 接口：`src/platform/screen_capture.h`；实现：`src/platform/macos/screen_capture_screencapturekit.mm`、`src/platform/windows/screen_capture_dxgi.cpp`。
 
 ## 1. 定位与分层
 
@@ -21,7 +21,7 @@
   - 帧回调在采集内部线程触发，不得阻塞；`Stop()` 不得从回调中调用。
   - `Stop()`：停止流、移除输出、排空回调队列；`Stats()`/`Config()` 在 Stop 后仍可查询。
   - `ScreenFrame`：格式、原生句柄、保活引用、宽高、两个 plane stride、帧序号、Host 单调时钟时间戳、display ID。
-- 非 Apple 平台当前返回 `Unsupported`（Windows DXGI Desktop Duplication / Linux PipeWire xdg-desktop-portal 待实现）。
+- Windows 使用 DXGI Desktop Duplication（优先 `IDXGIOutput5::DuplicateOutput1`，回退 `DuplicateOutput`）；Linux 暂返回 `Unsupported`（PipeWire xdg-desktop-portal 待实现）。
 
 ## 3. macOS 实现（ScreenCaptureKit）
 
@@ -48,10 +48,19 @@
 - UI 底部状态栏展示 `capture` 状态徽章；权限不足或采集失败在 Hero 状态文案中提示。
 - 测试：`src/platform/tests/screen_capture_test.cpp`（显示器枚举、非法参数、真实采集帧验证）、`src/hostd/tests/hostd_service_test.cpp`（注入 Fake 采集器验证启停生命周期）。
 
-## 5. 待办
+## 5. Windows 实现（DXGI Desktop Duplication）
 
-- 采集帧接入 hostd 帧调度/背压（最新帧合并、过载丢帧）与 NeoRtc 编码管线。
+- 设备与输出：按目标显示器所在 adapter 创建 D3D11 device；优先 `IDXGIOutput5::DuplicateOutput1`（请求 `B8G8R8A8_UNORM` / `R10G10B10A2_UNORM`），不可用时回退 `DuplicateOutput`。
+- GPU 转换：通过 `ID3D11VideoProcessor` 在 GPU/视频引擎上完成 BGRA/R10 → NV12 的缩放与色彩空间转换（BT.709 limited），再把 NV12 回读到 CPU 供编码器使用；视频处理器不可用或格式不支持时回退到 CPU 双线性缩放 + NV12 转换路径。
+- 鼠标光标：DDA 返回的独立指针形状在 NV12 帧上合成（支持 COLOR / MASKED_COLOR / MONOCHROME）；关闭 `capture_cursor` 且只有指针变化的帧直接跳过。
+- 旋转：按 `DXGI_OUTPUT_DESC.Rotation` 处理 90/180/270 度旋转；输出尺寸按旋转后的桌面尺寸计算。
+- 错误恢复：`DXGI_ERROR_ACCESS_LOST` 时释放并重新创建 duplication，更新旋转状态；无法恢复时回调错误并停止。
+- 测试：`neodesk_platform_screen_capture_test` 在有交互桌面的 Windows 上验证采集；SSH/session 0 环境无桌面时跳过真实采集测试，仍验证参数校验、显示器枚举失败路径和权限查询。
+
+## 6. 待办
+
 - 采集目标选择（指定显示器、单窗口、区域裁剪）与排除 host 自身窗口。
 - macOS 屏幕权限引导流程（主程序 UI 展示与请求授权、TCC 归属验证）。
-- Windows（DXGI Desktop Duplication）/ Linux（PipeWire + xdg-desktop-portal）实现。
+- 鼠标光标与桌面帧进一步解耦（独立指针协议，避免指针移动触发整帧编码）。
+- Linux（PipeWire + xdg-desktop-portal）实现。
 - 系统音频采集（v0 暂不做音频）。

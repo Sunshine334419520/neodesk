@@ -23,6 +23,8 @@ constexpr std::string_view kMethodDiagnosticsSetEnabled =
     "host.diagnostics.set_enabled";
 constexpr std::string_view kMethodDiagnosticsSnapshot =
     "host.diagnostics.snapshot";
+constexpr std::string_view kMethodSetVideoPreferences =
+    "host.set_video_preferences";
 constexpr std::string_view kEventStateChanged = "host.state_changed";
 
 std::string_view LeaseStateName(ControlLeaseState state) {
@@ -122,6 +124,11 @@ void HostdService::RegisterHandlers() {
       std::string(kMethodDiagnosticsSnapshot),
       [this](const nlohmann::json& params) {
         return HandleDiagnosticsSnapshot(params);
+      });
+  server_->RegisterMethod(
+      std::string(kMethodSetVideoPreferences),
+      [this](const nlohmann::json& params) {
+        return HandleSetVideoPreferences(params);
       });
   server_->SetClientConnectedHandler(
       [this](std::shared_ptr<ipc::RpcPeer> peer) {
@@ -249,6 +256,7 @@ nlohmann::json HostdService::BuildStateLocked(core::LeaseTimePoint now) {
       state[it.key()] = it.value();
     }
     state["enabled"] = enabled_;
+    state["video"] = {{"hardware_encoder", hardware_encoder_}};
     return state;
   }
 #endif
@@ -266,6 +274,7 @@ nlohmann::json HostdService::BuildStateLocked(core::LeaseTimePoint now) {
       {"can_send_input", false},
       {"error", ""},
       {"input_state", "disabled"},
+      {"video", {{"hardware_encoder", hardware_encoder_}}},
       {"capture", CaptureStateJsonLocked()},
   };
   if (!session_) {
@@ -326,6 +335,10 @@ ipc::JsonResult HostdService::HandleSetEnabled(const nlohmann::json& params) {
       session_options.server_url = options_.server_url;
       session_options.host_id = options_.host_id;
       session_options.host_name = options_.host_name;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        session_options.hardware_encoder = hardware_encoder_;
+      }
       session_options.create_capturer = options_.create_capturer;
       session_options.create_injector = options_.create_injector;
       session_options.on_state_changed = [this] { OnHostSessionChanged(); };
@@ -663,6 +676,36 @@ ipc::JsonResult HostdService::HandleDiagnosticsSnapshot(
         {"gauges", nlohmann::json::object()},
         {"latencies", nlohmann::json::object()}}},
   };
+}
+
+ipc::JsonResult HostdService::HandleSetVideoPreferences(
+    const nlohmann::json& params) {
+  if (!params.is_object() || !params.contains("hardware_encoder") ||
+      !params["hardware_encoder"].is_boolean()) {
+    return ipc::Error{ipc::ErrorCode::InvalidArgument,
+                      "params.hardware_encoder must be a boolean"};
+  }
+  const bool hardware_encoder = params["hardware_encoder"].get<bool>();
+  std::shared_ptr<HostSession> real_session;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    hardware_encoder_ = hardware_encoder;
+#if NEODESK_HOSTD_HAVE_RTC
+    real_session = real_session_;
+#endif
+  }
+#if NEODESK_HOSTD_HAVE_RTC
+  if (real_session) {
+    real_session->SetHardwareEncoder(hardware_encoder);
+  }
+#endif
+  nlohmann::json state;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state = BuildStateLocked(std::chrono::steady_clock::now());
+  }
+  BroadcastState(state);
+  return state;
 }
 
 void HostdService::OnHostSessionChanged() {

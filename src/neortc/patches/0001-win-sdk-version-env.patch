@@ -1,0 +1,23 @@
+From: NeoDesk Developers
+Subject: [PATCH] build: allow overriding Windows SDK version from environment
+
+Chromium's Windows toolchain setup hardcodes the SDK version expected by the
+pinned WebRTC revision. Development machines may only have an older compatible
+Windows SDK installed (for example 10.0.26100.0). Read an optional
+NEORT_WINDOWS_SDK_VERSION environment variable so NeoDesk can select the
+installed SDK without editing the fetched WebRTC tree.
+
+diff --git a/build/toolchain/win/setup_toolchain.py b/build/toolchain/win/setup_toolchain.py
+index 2e04c7c..8c4a7b1 100644
+--- a/build/toolchain/win/setup_toolchain.py
++++ b/build/toolchain/win/setup_toolchain.py
+@@ -21,7 +21,8 @@ import action_helpers
+ import gn_helpers
+ 
+ SCRIPT_DIR = os.path.dirname(__file__)
+-SDK_VERSION = '10.0.28000.0'
++SDK_VERSION = os.environ.get('NEORT_WINDOWS_SDK_VERSION',
++                             '10.0.28000.0')
+ MSVC_DIR = re.compile('^.*/VC/Tools/MSVC/[^/]+/include$')
+ WINDOWS_KITS_DIR = re.compile(r'^(.*/Windows Kits/\d+/Include/[^/]+)/.*')
+ 

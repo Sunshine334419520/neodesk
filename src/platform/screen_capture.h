@@ -42,7 +42,8 @@ struct DisplayInfo {
   // Platform identifier (macOS: decimal CGDirectDisplayID).
   std::string id;
   std::string name;
-  // Logical desktop bounds in points / global display coordinates.
+  // Desktop bounds in platform desktop coordinates (macOS: points; Windows:
+  // physical pixels with a per-monitor DPI aware process).
   int x = 0;
   int y = 0;
   int width = 0;
@@ -59,11 +60,19 @@ struct DisplayInfo {
 // The native handle is owned by buffer_ref; copy the ScreenFrame to extend
 // the lifetime of the underlying CVPixelBuffer. The handle is borrowed for the
 // duration of the callback if callers only inspect the frame synchronously.
+//
+// CPU-backed frames (Windows DXGI capture, and any other capturer that cannot
+// hand a native GPU buffer to the encoder) set `data` to packed pixels owned by
+// `buffer_ref`: for Bgra8 one BGRA8 image with `data_stride` bytes per row; for
+// Nv12 the Y plane at `data` (stride_y) followed by the interleaved UV plane at
+// data + stride_y * height (stride_uv, height/2 rows).
 struct ScreenFrame {
   ScreenFrameFormat format = ScreenFrameFormat::Nv12;
   NativeFrameKind native_kind = NativeFrameKind::CvPixelBuffer;
   const void* native_handle = nullptr;
   std::shared_ptr<const void> buffer_ref;
+  const std::uint8_t* data = nullptr;
+  int data_stride = 0;
   int width = 0;
   int height = 0;
   int stride_y = 0;
@@ -101,7 +110,7 @@ using ScreenCaptureErrorCallback =
 // Enumerates capturable displays without requiring Screen Recording permission.
 ScreenCaptureResult<std::vector<DisplayInfo>> ListDisplays();
 
-// Screen Recording TCC permission helpers (macOS).
+// Screen Recording TCC permission helpers (macOS; always true on Windows).
 bool HasScreenCapturePermission();
 // May display the system permission prompt on macOS; returns the immediate result.
 bool RequestScreenCapturePermission();
@@ -122,8 +131,8 @@ class ScreenCapturer {
   virtual ScreenCaptureStats Stats() const = 0;
 };
 
-// Platform implementation (ScreenCaptureKit on macOS). Other platforms return
-// Unsupported until their backends are implemented.
+// Platform implementation (ScreenCaptureKit on macOS, DXGI Desktop Duplication
+// on Windows). Other platforms return Unsupported until implemented.
 ScreenCaptureResult<std::unique_ptr<ScreenCapturer>> CreateScreenCapturer();
 
 }  // namespace neodesk::platform

@@ -76,6 +76,73 @@ webrtc::scoped_refptr<webrtc::I420Buffer> FrameToI420Buffer(
       stride_v);
 }
 
+// Zero-copy adapters for CPU frames so WebRTC encoders receive the original
+// I420/NV12 planes without an unnecessary copy or color conversion.
+class I420FrameBufferAdapter : public webrtc::I420BufferInterface {
+ public:
+  explicit I420FrameBufferAdapter(
+      std::shared_ptr<const neortc::internal::VideoFrameBuffer> source)
+      : source_(std::move(source)) {}
+
+  int width() const override { return source_ ? source_->width() : 0; }
+  int height() const override { return source_ ? source_->height() : 0; }
+
+  const uint8_t* DataY() const override {
+    return source_ ? source_->plane(0).data() : nullptr;
+  }
+  const uint8_t* DataU() const override {
+    return source_ ? source_->plane(1).data() : nullptr;
+  }
+  const uint8_t* DataV() const override {
+    return source_ ? source_->plane(2).data() : nullptr;
+  }
+  int StrideY() const override { return source_ ? source_->stride(0) : 0; }
+  int StrideU() const override { return source_ ? source_->stride(1) : 0; }
+  int StrideV() const override { return source_ ? source_->stride(2) : 0; }
+
+  std::string storage_representation() const override {
+    return "NeoRtcCpuI420";
+  }
+
+ private:
+  std::shared_ptr<const neortc::internal::VideoFrameBuffer> source_;
+};
+
+class Nv12FrameBufferAdapter : public webrtc::NV12BufferInterface {
+ public:
+  explicit Nv12FrameBufferAdapter(
+      std::shared_ptr<const neortc::internal::VideoFrameBuffer> source)
+      : source_(std::move(source)) {}
+
+  int width() const override { return source_ ? source_->width() : 0; }
+  int height() const override { return source_ ? source_->height() : 0; }
+
+  int StrideY() const override { return source_ ? source_->stride(0) : 0; }
+  int StrideUV() const override { return source_ ? source_->stride(1) : 0; }
+  const uint8_t* DataY() const override {
+    return source_ ? source_->plane(0).data() : nullptr;
+  }
+  const uint8_t* DataUV() const override {
+    return source_ ? source_->plane(1).data() : nullptr;
+  }
+
+  webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override {
+    if (!source_) {
+      return nullptr;
+    }
+    const VideoFrame frame =
+        neortc::detail::VideoFrameAccess::Wrap(source_);
+    return FrameToI420Buffer(frame);
+  }
+
+  std::string storage_representation() const override {
+    return "NeoRtcCpuNV12";
+  }
+
+ private:
+  std::shared_ptr<const neortc::internal::VideoFrameBuffer> source_;
+};
+
 // Wraps a native NeoRtc frame for WebRTC. The underlying buffer is kept alive
 // by the NeoRtc frame; ToI420() converts lazily for software encoders.
 class NativeWebRtcFrameBuffer : public webrtc::VideoFrameBuffer {
@@ -98,6 +165,11 @@ class NativeWebRtcFrameBuffer : public webrtc::VideoFrameBuffer {
 
   std::string storage_representation() const override {
     return "NeoRtcNativeFrame";
+  }
+
+  const std::shared_ptr<const neortc::internal::VideoFrameBuffer>& source()
+      const {
+    return source_;
   }
 
  private:
@@ -182,6 +254,14 @@ Result<webrtc::VideoFrame> ToWebRtcVideoFrame(const VideoFrame& frame) {
   if (buffer->memory_type() == MemoryType::Native) {
     webrtc_buffer =
         webrtc::make_ref_counted<NativeWebRtcFrameBuffer>(std::move(buffer));
+  } else if (buffer->format() == PixelFormat::I420 &&
+             buffer->plane_count() >= 3) {
+    webrtc_buffer = webrtc::make_ref_counted<I420FrameBufferAdapter>(
+        std::move(buffer));
+  } else if (buffer->format() == PixelFormat::NV12 &&
+             buffer->plane_count() >= 2) {
+    webrtc_buffer = webrtc::make_ref_counted<Nv12FrameBufferAdapter>(
+        std::move(buffer));
   } else {
     webrtc::scoped_refptr<webrtc::I420Buffer> i420 =
         FrameToI420Buffer(frame);
@@ -266,6 +346,18 @@ Result<VideoFrame> FromWebRtcVideoFrame(const webrtc::VideoFrame& frame) {
         frame.processing_time()->finish.us() + webrtc_to_steady_us;
   }
   return neortc::detail::VideoFrameAccess::Wrap(std::move(neo_buffer), timing);
+}
+
+std::shared_ptr<const VideoFrameBuffer> GetNeoRtcNativeSource(
+    const webrtc::VideoFrame& frame) {
+  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> buffer =
+      frame.video_frame_buffer();
+  if (!buffer || buffer->type() != webrtc::VideoFrameBuffer::Type::kNative ||
+      buffer->storage_representation() != "NeoRtcNativeFrame") {
+    return nullptr;
+  }
+  auto* native = static_cast<NativeWebRtcFrameBuffer*>(buffer.get());
+  return native->source();
 }
 
 }  // namespace neortc::internal

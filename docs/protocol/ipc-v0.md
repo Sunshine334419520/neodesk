@@ -8,13 +8,13 @@
 
 - **用途**：同一台机器上 `neodesk` 主程序（UI）与 `neodesk-hostd`（被控端后台服务）之间的本地控制/状态通信：host 状态、会话事件、权限审批请求/结果、配置、控制指示。
 - **不承载**：音视频媒体、屏幕帧、文件内容（走 WebRTC/native surface）；Agent 执行器的本地接口另设独立端点与权限/审计。
-- **不引入第三方 IPC 库**：直接使用系统本地 IPC（macOS/Linux Unix domain socket，Windows Named Pipe 后续实现）。
+- **不引入第三方 IPC 库**：直接使用系统本地 IPC（macOS/Linux Unix domain socket，Windows Named Pipe）。
 
 ## 2. 传输与安全
 
 | 项 | 规则 |
 |---|---|
-| 传输 | POSIX：`AF_UNIX` + `SOCK_STREAM`；Windows：Named Pipe（待实现，同一接口） |
+| 传输 | POSIX：`AF_UNIX` + `SOCK_STREAM`；Windows：Named Pipe（同一接口，字节流 + overlapped I/O） |
 | 路径 | 用户私有运行目录（Linux `$XDG_RUNTIME_DIR/neodesk/hostd.sock`，macOS 用户目录下短路径）；**绝不监听 TCP** |
 | 权限 | socket 文件 `0600`、目录 `0700`；Windows Named Pipe 使用同用户 ACL 且拒绝远程客户端 |
 | 对端校验 | 接受连接时校验同 UID（macOS `getpeereid`、Linux `SO_PEERCRED`）；非同一用户直接关闭 |
@@ -104,6 +104,8 @@ Client (UI)                                Server (hostd)
 | `host.session.deny` | `{}` | 状态快照 | 拒绝待处理请求并清理会话 |
 | `host.session.revoke` | `{}` | 状态快照 | 撤销已授予的控制权，会话保留、租约回到 `idle` |
 | `host.request_permission` | `{ "kind": "screen_capture" \| "input" }` | 状态快照 | 触发系统权限请求（macOS Screen Recording / Accessibility），并在可用时刷新采集/注入状态 |
+| `host.set_video_preferences` | `{ "hardware_encoder": bool }` | 状态快照 | 设置 Host 新连接是否优先使用硬件 H.264 编码（不可用时自动回退软件）；当前连接保持原设置 |
+| `host.diagnostics.set_enabled` / `host.diagnostics.snapshot` | 见实现 | 诊断快照 | 开关/获取详细诊断指标 |
 
 状态快照（`host.status`/各方法的 `result` 以及事件参数）：
 
@@ -122,6 +124,9 @@ Client (UI)                                Server (hostd)
   "controller_id": "controller-123",
   "input_state": "ready",
   "error": "",
+  "video": {
+    "hardware_encoder": true
+  },
   "capture": {
     "state": "running",
     "width": 1662,
@@ -147,6 +152,7 @@ Client (UI)                                Server (hostd)
 
 - `host.state_changed`：参数为完整状态快照；连接建立时 hostd 主动推送一次，之后每次状态变更（开关被控、入站请求、批准、拒绝、撤销）广播。
 - 预留后续事件：`host.session_state`、`host.control_activity`、`host.approval_requested`、`host.error`。
+- `video.hardware_encoder`：设置界面 “Hardware encoding” 开关；Controller 侧 “Hardware decoding” 是 `neodesk` 本地会话选项（作用于新连接）。
 - 预留后续方法：`host.config.get`、`host.config.set`、`host.shutdown`。
 - 所有 payload 遵循“未知字段忽略、缺失必填字段报错”的校验规则（与 `protocol` 一致）。
 
@@ -154,9 +160,9 @@ Client (UI)                                Server (hostd)
 
 `src/ipc/endpoint_paths.h/.cpp`：
 
-- 默认运行目录：macOS `$TMPDIR/neodesk-<uid>`，Linux `$XDG_RUNTIME_DIR/neodesk`（无则 `/tmp/neodesk-<uid>`）；可用 `NEODESK_IPC_DIR` 覆盖（测试/开发）。
-- 目录权限 `0700`；默认文件为 `hostd.sock` 与 `hostd.token`。
-- Token 为 32 字节 CSPRNG 小写 hex（64 字符）；token 文件原子写入且权限 `0600`，读取时拒绝符号链接、非当前用户文件及组/其他用户可读写文件。
+- 默认运行目录：macOS `$TMPDIR/neodesk-<uid>`，Linux `$XDG_RUNTIME_DIR/neodesk`（无则 `/tmp/neodesk-<uid>`），Windows `%LOCALAPPDATA%\NeoDesk\run`；可用 `NEODESK_IPC_DIR` 覆盖（测试/开发）。
+- 目录权限 `0700`；默认文件为 `hostd.sock` 与 `hostd.token`。Windows 上 `hostd.sock` 路径会映射为同用户 ACL 的 Named Pipe（`\\.\pipe\neodesk-...`，`PIPE_REJECT_REMOTE_CLIENTS`，服务端校验客户端进程用户 SID），目录与 token 文件使用受保护 DACL（仅当前用户与 SYSTEM）。
+- Token 为 32 字节 CSPRNG 小写 hex（64 字符，Windows 使用 `BCryptGenRandom`）；token 文件原子写入且权限 `0600`，读取时拒绝符号链接、非当前用户文件及组/其他用户可读写文件。
 
 ## 6. 线程与生命周期
 
@@ -183,11 +189,11 @@ Client (UI)                                Server (hostd)
 
 当前实现（`src/ipc`）已具备生产级基础：原生本地 socket、文件权限、同用户校验、Token 握手、常量时间比较、版本校验、帧上限、流式分帧、握手超时与可配置读写超时、非死锁关闭、错误分类、RPC 请求/响应/事件/超时、双向调用、自动重连与退避、单元测试。要支撑长期生产运行，仍需补齐：
 
-1. **Windows Named Pipe 实现**：`LocalConnection`/`LocalEndpoint` 的 Windows 分支目前返回 `NotImplemented`；需要当前用户 ACL、`PIPE_REJECT_REMOTE_CLIENTS`、客户端身份校验。
+1. **Windows 平台验证**：Named Pipe 已实现并通过单元测试，仍需在 Windows CI 和真实 hostd/UI 长时间运行下验证并发重连、超时与取消。
 2. **连接/状态细节**：IpcServer 多客户端上限、单客户端慢读/背压与发送队列、Stop 时阻塞在握手中的连接线程等待（受握手超时约束）、客户端在途请求断开后的业务幂等/重试、避免重复审批。
 3. **健壮性/资源限制**：最大连接数、慢客户端背压与发送队列、JSON 嵌套深度/大小限制、目录与 token 文件的防符号链接/权限检查。
 4. **可观测性**：结构化日志（连接/握手失败原因、请求耗时）、审计（审批/控制操作由 hostd 记录）、指标。
 5. **安全强化**：CSPRNG token 生成与原子落盘、token 轮换/权限文件校验、Agent 执行器独立端点权限、可疑连接限速。
 6. **测试**：并发/压力/慢读写测试、Windows 平台 CI。
 
-结论：**架构与基础实现适合生产；RPC 封装/超时/重连已完成，补齐 Windows 实现、资源背压、可观测性与安全运维细节后即可生产使用。**
+结论：**架构与基础实现适合生产；RPC 封装/超时/重连与 Windows Named Pipe 已完成，补齐资源背压、可观测性与安全运维细节后即可生产使用。**

@@ -1,4 +1,4 @@
-import { ActionButton, Badge, FloatingButton, StatusOrb, TextField } from "components.slint";
+import { ActionButton, Badge, FloatingButton, StatusOrb, TextField, ToggleSwitch } from "components.slint";
 
 
 component DiagnosticRow inherits Rectangle {
@@ -886,7 +886,7 @@ export component SessionWindow inherits Window {
 
 export component SettingsWindow inherits Window {
     width: 780px;
-    height: 840px;
+    height: 980px;
     title: "NeoDesk Settings";
     background: #0A0E14;
 
@@ -909,12 +909,16 @@ export component SettingsWindow inherits Window {
     in-out property <bool> screen_permission_granted: false;
     in-out property <bool> input_permission_granted: false;
     in-out property <bool> capture_permission_granted: false;
+    in-out property <bool> hardware_encoder: true;
+    in-out property <bool> hardware_decoder: true;
 
     callback close_settings();
     callback toggle_host(bool);
     callback request_permission(string);
     callback request_input_capture_permission();
     callback open_diagnostics();
+    callback set_hardware_encoder(bool);
+    callback set_hardware_decoder(bool);
 
     Rectangle {
         x: 0;
@@ -1171,6 +1175,110 @@ export component SettingsWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         clicked => {
                             root.request_input_capture_permission();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Video codec preferences
+        Rectangle {
+            border-radius: 16px;
+            background: @linear-gradient(135deg, #121924 0%, #0E131C 100%);
+            border-width: 1px;
+            border-color: #202A38;
+
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 16px;
+                padding-bottom: 14px;
+                spacing: 8px;
+
+                Text {
+                    text: "VIDEO CODECS";
+                    color: #34D399;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 1.5px;
+                }
+
+                Text {
+                    text: "Choose H.264 hardware acceleration for encoding and decoding. Hardware automatically falls back to software if unavailable. Changes apply to new connections.";
+                    color: #94A3B8;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    height: 44px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Hardware encoding";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 170px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Host uses GPU H.264 encoder";
+                        color: #7C8BA0;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    Badge {
+                        text: root.hardware_encoder ? "Hardware" : "Software";
+                        tone: root.hardware_encoder ? #34D399 : #94A3B8;
+                        fill: root.hardware_encoder ? #0F2E22 : #141A22;
+                        edge: root.hardware_encoder ? #1F6B4E : #232C38;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    ToggleSwitch {
+                        checked: root.hardware_encoder;
+                        toggle_enabled: root.connected;
+                        y: (parent.height - self.height) / 2;
+                        toggled(enabled) => {
+                            root.hardware_encoder = enabled;
+                            root.set_hardware_encoder(enabled);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 44px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Hardware decoding";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 170px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Controller uses GPU H.264 decoder";
+                        color: #7C8BA0;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    Badge {
+                        text: root.hardware_decoder ? "Hardware" : "Software";
+                        tone: root.hardware_decoder ? #34D399 : #94A3B8;
+                        fill: root.hardware_decoder ? #0F2E22 : #141A22;
+                        edge: root.hardware_decoder ? #1F6B4E : #232C38;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    ToggleSwitch {
+                        checked: root.hardware_decoder;
+                        y: (parent.height - self.height) / 2;
+                        toggled(enabled) => {
+                            root.hardware_decoder = enabled;
+                            root.set_hardware_decoder(enabled);
                         }
                     }
                 }

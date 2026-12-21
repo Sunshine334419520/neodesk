@@ -231,3 +231,36 @@ export component StatusOrb inherits Rectangle {
         }
     }
 }
+
+export component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> toggle_enabled: true;
+    callback toggled(bool);
+
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    opacity: root.toggle_enabled ? 1.0 : 0.42;
+    background: root.checked ? #2563EB : #1A2330;
+    border-width: 1px;
+    border-color: root.checked ? #3B82F6 : #334155;
+
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        x: root.checked ? 23px : 3px;
+        y: 2px;
+        background: #F8FAFC;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.toggle_enabled) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
+        }
+    }
+}

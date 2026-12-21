@@ -1,16 +1,32 @@
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <optional>
 #include <string>
 
+#if defined(_WIN32)
+#include "platform/windows/win_util.h"
+#endif
 #include "ipc/endpoint_paths.h"
 #include "observability/logging.h"
 #include "ui/host_ui.h"
 
 namespace {
+
+std::uint64_t CurrentProcessId() {
+#if defined(_WIN32)
+  return static_cast<std::uint64_t>(::_getpid());
+#else
+  return static_cast<std::uint64_t>(::getpid());
+#endif
+}
 
 void PrintUsage() {
   std::fprintf(
@@ -23,6 +39,9 @@ void PrintUsage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#endif
   neodesk::observability::LoggingOptions logging;
   logging.process_name = "neodesk";
   logging.log_dir = neodesk::observability::DefaultLogDirectory("neodesk");
@@ -76,7 +95,7 @@ int main(int argc, char** argv) {
   neodesk::ui::HostUi::Options options;
   options.socket_path = socket_path;
   options.token = std::move(token);
-  options.pid = static_cast<std::uint64_t>(::getpid());
+  options.pid = CurrentProcessId();
   options.default_server_url = server_url;
   options.auto_pair_code = auto_pair_code;
   options.open_settings = open_settings;

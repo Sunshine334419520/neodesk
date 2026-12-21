@@ -12,11 +12,11 @@
 
 namespace neodesk::net {
 
-// POSIX blocking TCP socket with optional read/write deadlines.
+// Blocking TCP socket with optional read/write deadlines (POSIX or Winsock).
 class TcpSocket {
  public:
   TcpSocket() = default;
-  explicit TcpSocket(int fd);
+  explicit TcpSocket(std::intptr_t fd);
   ~TcpSocket();
 
   TcpSocket(TcpSocket&& other) noexcept;
@@ -46,18 +46,18 @@ class TcpSocket {
   void Shutdown();
   void Close();
   bool valid() const { return fd_ >= 0; }
-  int fd() const { return fd_; }
+  std::intptr_t fd() const { return fd_; }
 
  private:
   Result<void> FillBuffer(std::chrono::milliseconds timeout, bool* eof);
-  int fd_ = -1;
+  std::intptr_t fd_ = -1;
   std::string rx_buffer_;
 };
 
 class TcpListener {
  public:
   TcpListener() = default;
-  explicit TcpListener(int fd, std::uint16_t port);
+  explicit TcpListener(std::intptr_t fd, std::uint16_t port);
   ~TcpListener();
 
   TcpListener(TcpListener&& other) noexcept;
@@ -76,7 +76,7 @@ class TcpListener {
   std::uint16_t port() const { return port_; }
 
  private:
-  int fd_ = -1;
+  std::intptr_t fd_ = -1;
   std::uint16_t port_ = 0;
 };
 

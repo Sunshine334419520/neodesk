@@ -2,10 +2,23 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -13,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 namespace neodesk::net {
 namespace {
@@ -25,8 +39,113 @@ Error InvalidArgument(std::string message) {
   return Error{ErrorCode::InvalidArgument, std::move(message)};
 }
 
-bool SetNonBlocking(int fd, bool nonblocking) {
-  int flags = ::fcntl(fd, F_GETFL, 0);
+#if defined(_WIN32)
+using NativeSocket = SOCKET;
+constexpr NativeSocket kInvalidNativeSocket = INVALID_SOCKET;
+using SockLen = int;
+constexpr int kShutdownBoth = SD_BOTH;
+
+bool EnsureWinsockInitialized() {
+  static const bool initialized = [] {
+    WSADATA data{};
+    return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  return initialized;
+}
+
+int LastSocketError() { return ::WSAGetLastError(); }
+
+bool IsInterrupted(int error) { return error == WSAEINTR; }
+
+bool IsWouldBlock(int error) { return error == WSAEWOULDBLOCK; }
+
+bool IsConnectInProgress(int error) {
+  return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS;
+}
+
+std::string SocketErrorText(int code) {
+  char* buffer = nullptr;
+  const DWORD length = ::FormatMessageA(
+      FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+          FORMAT_MESSAGE_IGNORE_INSERTS,
+      nullptr, static_cast<DWORD>(code), 0,
+      reinterpret_cast<char*>(&buffer), 0, nullptr);
+  std::string message;
+  if (length > 0 && buffer != nullptr) {
+    message.assign(buffer, length);
+    ::LocalFree(buffer);
+    while (!message.empty() &&
+           (message.back() == '\n' || message.back() == '\r' ||
+            message.back() == ' ')) {
+      message.pop_back();
+    }
+  }
+  if (message.empty()) {
+    message = "Winsock error " + std::to_string(code);
+  }
+  return message;
+}
+
+std::string GaiErrorText(int code) {
+  const char* text = ::gai_strerrorA(code);
+  return text != nullptr ? std::string(text)
+                         : ("getaddrinfo error " + std::to_string(code));
+}
+
+int PollOne(std::intptr_t fd, short events, int timeout_ms) {
+  WSAPOLLFD pfd{};
+  pfd.fd = static_cast<SOCKET>(fd);
+  pfd.events = events;
+  return ::WSAPoll(&pfd, 1, timeout_ms);
+}
+#else
+using NativeSocket = int;
+constexpr NativeSocket kInvalidNativeSocket = -1;
+using SockLen = socklen_t;
+constexpr int kShutdownBoth = SHUT_RDWR;
+
+bool EnsureWinsockInitialized() { return true; }
+
+int LastSocketError() { return errno; }
+
+bool IsInterrupted(int error) { return error == EINTR; }
+
+bool IsWouldBlock(int error) {
+  return error == EAGAIN || error == EWOULDBLOCK;
+}
+
+bool IsConnectInProgress(int error) { return error == EINPROGRESS; }
+
+std::string SocketErrorText(int code) { return std::strerror(code); }
+
+std::string GaiErrorText(int code) { return ::gai_strerror(code); }
+
+int PollOne(std::intptr_t fd, short events, int timeout_ms) {
+  struct pollfd pfd {};
+  pfd.fd = static_cast<int>(fd);
+  pfd.events = events;
+  return ::poll(&pfd, 1, timeout_ms);
+}
+#endif
+
+NativeSocket ToNativeSocket(std::intptr_t fd) {
+  return static_cast<NativeSocket>(fd);
+}
+
+void CloseNativeSocket(NativeSocket fd) {
+#if defined(_WIN32)
+  ::closesocket(fd);
+#else
+  ::close(fd);
+#endif
+}
+
+bool SetNonBlocking(std::intptr_t fd, bool nonblocking) {
+#if defined(_WIN32)
+  u_long mode = nonblocking ? 1UL : 0UL;
+  return ::ioctlsocket(ToNativeSocket(fd), FIONBIO, &mode) == 0;
+#else
+  int flags = ::fcntl(static_cast<int>(fd), F_GETFL, 0);
   if (flags < 0) {
     return false;
   }
@@ -35,21 +154,30 @@ bool SetNonBlocking(int fd, bool nonblocking) {
   } else {
     flags &= ~O_NONBLOCK;
   }
-  return ::fcntl(fd, F_SETFL, flags) == 0;
+  return ::fcntl(static_cast<int>(fd), F_SETFL, flags) == 0;
+#endif
 }
 
-#if defined(__APPLE__)
+#if defined(_WIN32)
+constexpr int kSendFlags = 0;
+#elif defined(__APPLE__)
 constexpr int kSendFlags = 0;
 #else
 constexpr int kSendFlags = MSG_NOSIGNAL;
 #endif
 
+int PollTimeoutMs(long long count) {
+  return static_cast<int>(
+      std::clamp<long long>(count, 0, static_cast<long long>(INT_MAX)));
+}
+
 }  // namespace
 
-TcpSocket::TcpSocket(int fd) : fd_(fd) {
+TcpSocket::TcpSocket(std::intptr_t fd) : fd_(fd) {
 #if defined(__APPLE__)
   int one = 1;
-  ::setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+  ::setsockopt(static_cast<int>(fd_), SOL_SOCKET, SO_NOSIGPIPE, &one,
+               sizeof(one));
 #endif
 }
 
@@ -81,6 +209,10 @@ Result<TcpSocket> TcpSocket::ConnectToHostPort(
   if (host.empty() || port == 0) {
     return InvalidArgument("host and port are required");
   }
+  if (!EnsureWinsockInitialized()) {
+    return Error{ErrorCode::ConnectionFailed,
+                 "failed to initialize Winsock"};
+  }
   struct addrinfo hints {};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
@@ -90,56 +222,67 @@ Result<TcpSocket> TcpSocket::ConnectToHostPort(
       ::getaddrinfo(host.c_str(), port_string.c_str(), &hints, &results);
   if (gai != 0) {
     return Error{ErrorCode::ConnectionFailed,
-                 std::string("getaddrinfo failed: ") + ::gai_strerror(gai)};
+                 "getaddrinfo failed: " + GaiErrorText(gai)};
   }
 
-  int last_errno = 0;
-  int connected_fd = -1;
+  int last_error = 0;
+  std::intptr_t connected_fd = -1;
   for (struct addrinfo* entry = results; entry; entry = entry->ai_next) {
-    const int fd = ::socket(entry->ai_family, entry->ai_socktype,
-                            entry->ai_protocol);
-    if (fd < 0) {
-      last_errno = errno;
+    const NativeSocket fd = ::socket(entry->ai_family, entry->ai_socktype,
+                                     entry->ai_protocol);
+    if (fd == kInvalidNativeSocket) {
+      last_error = LastSocketError();
       continue;
     }
-    SetNonBlocking(fd, true);
-    int rc = ::connect(fd, entry->ai_addr, entry->ai_addrlen);
-    if (rc != 0 && errno == EINPROGRESS) {
-      struct pollfd pfd {};
-      pfd.fd = fd;
-      pfd.events = POLLOUT;
-      const int wait_ms = static_cast<int>(
-          std::max<long long>(0, timeout.count()));
-      rc = ::poll(&pfd, 1, wait_ms);
+    const std::intptr_t native_fd = static_cast<std::intptr_t>(fd);
+    SetNonBlocking(native_fd, true);
+    int rc = ::connect(fd, entry->ai_addr,
+                       static_cast<SockLen>(entry->ai_addrlen));
+    int error = rc == 0 ? 0 : LastSocketError();
+    if (rc != 0 && IsConnectInProgress(error)) {
+      const int wait_ms = PollTimeoutMs(timeout.count());
+      for (;;) {
+        rc = PollOne(native_fd, POLLOUT, wait_ms);
+        if (rc < 0 && IsInterrupted(LastSocketError())) {
+          continue;
+        }
+        break;
+      }
       if (rc > 0) {
-        int error = 0;
-        socklen_t length = sizeof(error);
-        ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length);
-        if (error != 0) {
-          errno = error;
+        int so_error = 0;
+        SockLen length = static_cast<SockLen>(sizeof(so_error));
+        ::getsockopt(fd, SOL_SOCKET, SO_ERROR,
+                     reinterpret_cast<char*>(&so_error), &length);
+        if (so_error != 0) {
+          last_error = so_error;
           rc = -1;
         } else {
           rc = 0;
         }
       } else if (rc == 0) {
-        errno = ETIMEDOUT;
+        last_error = 0;
         rc = -1;
       } else {
+        last_error = LastSocketError();
         rc = -1;
       }
+    } else if (rc != 0) {
+      last_error = error;
     }
     if (rc == 0) {
-      SetNonBlocking(fd, false);
-      connected_fd = fd;
+      SetNonBlocking(native_fd, false);
+      connected_fd = native_fd;
       break;
     }
-    last_errno = errno;
-    ::close(fd);
+    if (last_error == 0) {
+      last_error = error;
+    }
+    CloseNativeSocket(fd);
   }
   ::freeaddrinfo(results);
   if (connected_fd < 0) {
     return Error{ErrorCode::ConnectionFailed,
-                 std::string("connect failed: ") + std::strerror(last_errno)};
+                 "connect failed: " + SocketErrorText(last_error)};
   }
   return TcpSocket(connected_fd);
 }
@@ -152,23 +295,21 @@ Result<void> TcpSocket::FillBuffer(std::chrono::milliseconds timeout,
   }
   char buffer[4096];
   if (timeout.count() > 0) {
-    struct pollfd pfd {};
-    pfd.fd = fd_;
-    pfd.events = POLLIN;
-    const int wait_ms = static_cast<int>(timeout.count());
+    const int wait_ms = PollTimeoutMs(timeout.count());
     int rc = 0;
     do {
-      rc = ::poll(&pfd, 1, wait_ms);
-    } while (rc < 0 && errno == EINTR);
+      rc = PollOne(fd_, POLLIN, wait_ms);
+    } while (rc < 0 && IsInterrupted(LastSocketError()));
     if (rc == 0) {
       return Error{ErrorCode::Timeout, "read timed out"};
     }
     if (rc < 0) {
-      return IoError(std::string("poll() failed: ") + std::strerror(errno));
+      return IoError("poll() failed: " + SocketErrorText(LastSocketError()));
     }
   }
   for (;;) {
-    const ssize_t n = ::recv(fd_, buffer, sizeof(buffer), 0);
+    const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(::recv(
+        ToNativeSocket(fd_), buffer, static_cast<int>(sizeof(buffer)), 0));
     if (n > 0) {
       rx_buffer_.append(buffer, static_cast<std::size_t>(n));
       return {};
@@ -177,13 +318,14 @@ Result<void> TcpSocket::FillBuffer(std::chrono::milliseconds timeout,
       *eof = true;
       return {};
     }
-    if (errno == EINTR) {
+    const int error = LastSocketError();
+    if (IsInterrupted(error)) {
       continue;
     }
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    if (IsWouldBlock(error)) {
       return Error{ErrorCode::Timeout, "read timed out"};
     }
-    return IoError(std::string("recv() failed: ") + std::strerror(errno));
+    return IoError("recv() failed: " + SocketErrorText(error));
   }
 }
 
@@ -263,33 +405,36 @@ Result<void> TcpSocket::WriteAll(std::span<const std::uint8_t> data,
   std::size_t written = 0;
   while (written < data.size()) {
     if (timeout.count() > 0) {
-      struct pollfd pfd {};
-      pfd.fd = fd_;
-      pfd.events = POLLOUT;
+      const int wait_ms = PollTimeoutMs(timeout.count());
       int rc = 0;
       do {
-        rc = ::poll(&pfd, 1, static_cast<int>(timeout.count()));
-      } while (rc < 0 && errno == EINTR);
+        rc = PollOne(fd_, POLLOUT, wait_ms);
+      } while (rc < 0 && IsInterrupted(LastSocketError()));
       if (rc == 0) {
         return Error{ErrorCode::Timeout, "write timed out"};
       }
       if (rc < 0) {
-        return IoError(std::string("poll() failed: ") + std::strerror(errno));
+        return IoError("poll() failed: " + SocketErrorText(LastSocketError()));
       }
     }
-    const ssize_t n =
-        ::send(fd_, data.data() + written, data.size() - written, kSendFlags);
+    const std::size_t chunk =
+        std::min<std::size_t>(data.size() - written, 1u << 20);
+    const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(::send(
+        ToNativeSocket(fd_),
+        reinterpret_cast<const char*>(data.data() + written),
+        static_cast<int>(chunk), kSendFlags));
     if (n > 0) {
       written += static_cast<std::size_t>(n);
       continue;
     }
-    if (n < 0 && errno == EINTR) {
+    const int error = LastSocketError();
+    if (n < 0 && IsInterrupted(error)) {
       continue;
     }
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    if (n < 0 && IsWouldBlock(error)) {
       return Error{ErrorCode::Timeout, "write timed out"};
     }
-    return IoError(std::string("send() failed: ") + std::strerror(errno));
+    return IoError("send() failed: " + SocketErrorText(error));
   }
   return {};
 }
@@ -304,19 +449,20 @@ Result<void> TcpSocket::WriteAll(std::string_view data,
 
 void TcpSocket::Shutdown() {
   if (fd_ >= 0) {
-    ::shutdown(fd_, SHUT_RDWR);
+    ::shutdown(ToNativeSocket(fd_), kShutdownBoth);
   }
 }
 
 void TcpSocket::Close() {
   if (fd_ >= 0) {
-    ::close(fd_);
+    CloseNativeSocket(ToNativeSocket(fd_));
     fd_ = -1;
   }
   rx_buffer_.clear();
 }
 
-TcpListener::TcpListener(int fd, std::uint16_t port) : fd_(fd), port_(port) {}
+TcpListener::TcpListener(std::intptr_t fd, std::uint16_t port)
+    : fd_(fd), port_(port) {}
 
 TcpListener::~TcpListener() { Close(); }
 
@@ -339,6 +485,10 @@ TcpListener& TcpListener::operator=(TcpListener&& other) noexcept {
 
 Result<TcpListener> TcpListener::Bind(const std::string& host,
                                       std::uint16_t port) {
+  if (!EnsureWinsockInitialized()) {
+    return Error{ErrorCode::ConnectionFailed,
+                 "failed to initialize Winsock"};
+  }
   struct addrinfo hints {};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
@@ -349,37 +499,43 @@ Result<TcpListener> TcpListener::Bind(const std::string& host,
                                 port_string.c_str(), &hints, &results);
   if (gai != 0) {
     return Error{ErrorCode::ConnectionFailed,
-                 std::string("getaddrinfo failed: ") + ::gai_strerror(gai)};
+                 "getaddrinfo failed: " + GaiErrorText(gai)};
   }
-  int bound_fd = -1;
-  int bound_errno = 0;
+  std::intptr_t bound_fd = -1;
+  int bound_error = 0;
   for (struct addrinfo* entry = results; entry; entry = entry->ai_next) {
-    const int fd = ::socket(entry->ai_family, entry->ai_socktype,
-                            entry->ai_protocol);
-    if (fd < 0) {
-      bound_errno = errno;
+    const NativeSocket fd = ::socket(entry->ai_family, entry->ai_socktype,
+                                     entry->ai_protocol);
+    if (fd == kInvalidNativeSocket) {
+      bound_error = LastSocketError();
       continue;
     }
     int one = 1;
+#if defined(_WIN32)
+    ::setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                 reinterpret_cast<const char*>(&one), sizeof(one));
+#else
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (::bind(fd, entry->ai_addr, entry->ai_addrlen) == 0 &&
+#endif
+    if (::bind(fd, entry->ai_addr,
+               static_cast<SockLen>(entry->ai_addrlen)) == 0 &&
         ::listen(fd, 32) == 0) {
-      bound_fd = fd;
+      bound_fd = static_cast<std::intptr_t>(fd);
       break;
     }
-    bound_errno = errno;
-    ::close(fd);
+    bound_error = LastSocketError();
+    CloseNativeSocket(fd);
   }
   ::freeaddrinfo(results);
   if (bound_fd < 0) {
     return Error{ErrorCode::ConnectionFailed,
-                 std::string("bind/listen failed: ") +
-                     std::strerror(bound_errno)};
+                 "bind/listen failed: " + SocketErrorText(bound_error)};
   }
   struct sockaddr_storage address {};
-  socklen_t length = sizeof(address);
+  SockLen length = static_cast<SockLen>(sizeof(address));
   std::uint16_t bound_port = port;
-  if (::getsockname(bound_fd, reinterpret_cast<struct sockaddr*>(&address),
+  if (::getsockname(ToNativeSocket(bound_fd),
+                    reinterpret_cast<struct sockaddr*>(&address),
                     &length) == 0) {
     if (address.ss_family == AF_INET) {
       bound_port = ntohs(reinterpret_cast<struct sockaddr_in*>(&address)->sin_port);
@@ -396,40 +552,40 @@ Result<TcpSocket> TcpListener::Accept(std::chrono::milliseconds poll_interval) {
     if (fd_ < 0) {
       return Error{ErrorCode::Closed, "listener is closed"};
     }
-    struct pollfd pfd {};
-    pfd.fd = fd_;
-    pfd.events = POLLIN;
+    const int wait_ms = PollTimeoutMs(
+        std::max<long long>(1, poll_interval.count()));
     int rc = 0;
     do {
-      rc = ::poll(&pfd, 1, static_cast<int>(std::max<long long>(
-                               1, poll_interval.count())));
-    } while (rc < 0 && errno == EINTR);
+      rc = PollOne(fd_, POLLIN, wait_ms);
+    } while (rc < 0 && IsInterrupted(LastSocketError()));
     if (rc < 0) {
-      return IoError(std::string("poll() failed: ") + std::strerror(errno));
+      return IoError("poll() failed: " + SocketErrorText(LastSocketError()));
     }
     if (rc == 0) {
       continue;
     }
-    const int client = ::accept(fd_, nullptr, nullptr);
-    if (client < 0) {
-      if (errno == EINTR) {
+    const NativeSocket client =
+        ::accept(ToNativeSocket(fd_), nullptr, nullptr);
+    if (client == kInvalidNativeSocket) {
+      const int error = LastSocketError();
+      if (IsInterrupted(error)) {
         continue;
       }
-      return IoError(std::string("accept() failed: ") + std::strerror(errno));
+      return IoError("accept() failed: " + SocketErrorText(error));
     }
-    return TcpSocket(client);
+    return TcpSocket(static_cast<std::intptr_t>(client));
   }
 }
 
 void TcpListener::Shutdown() {
   if (fd_ >= 0) {
-    ::shutdown(fd_, SHUT_RDWR);
+    ::shutdown(ToNativeSocket(fd_), kShutdownBoth);
   }
 }
 
 void TcpListener::Close() {
   if (fd_ >= 0) {
-    ::close(fd_);
+    CloseNativeSocket(ToNativeSocket(fd_));
     fd_ = -1;
   }
 }

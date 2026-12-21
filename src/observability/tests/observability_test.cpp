@@ -44,12 +44,14 @@ TEST(ObservabilityTest, StructuredLoggingRingBufferAndRedaction) {
   EXPECT_EQ(parsed["fields"]["session_id"], "sess-1");
   EXPECT_EQ(parsed["fields"]["host_token"], "[REDACTED]");
 
-  std::ifstream file(dir / "test-proc.jsonl");
-  std::string line;
-  ASSERT_TRUE(std::getline(file, line));
-  const auto file_json = nlohmann::json::parse(line);
-  EXPECT_EQ(file_json["event"], "session.created");
-  EXPECT_EQ(file_json["fields"]["host_token"], "[REDACTED]");
+  {
+    std::ifstream file(dir / "test-proc.jsonl");
+    std::string line;
+    ASSERT_TRUE(std::getline(file, line));
+    const auto file_json = nlohmann::json::parse(line);
+    EXPECT_EQ(file_json["event"], "session.created");
+    EXPECT_EQ(file_json["fields"]["host_token"], "[REDACTED]");
+  }
 
   ShutdownLogging();
   std::filesystem::remove_all(dir);
@@ -70,14 +72,16 @@ TEST(ObservabilityTest, HumanReadableLogFileByDefault) {
       {{"session_id", "sess-1"}, {"host_token", "top-secret"}});
   neodesk::observability::FlushLogs();
 
-  std::ifstream file(dir / "human-proc.log");
-  std::string line;
-  ASSERT_TRUE(std::getline(file, line));
-  EXPECT_NE(line.find("[info] [session] session.created: session created"),
-            std::string::npos);
-  EXPECT_NE(line.find("host_token=[REDACTED]"), std::string::npos);
-  EXPECT_EQ(line.find("top-secret"), std::string::npos);
-  EXPECT_NE(line.rfind("{", 0), 0u);
+  {
+    std::ifstream file(dir / "human-proc.log");
+    std::string line;
+    ASSERT_TRUE(std::getline(file, line));
+    EXPECT_NE(line.find("[info] [session] session.created: session created"),
+              std::string::npos);
+    EXPECT_NE(line.find("host_token=[REDACTED]"), std::string::npos);
+    EXPECT_EQ(line.find("top-secret"), std::string::npos);
+    EXPECT_NE(line.rfind("{", 0), 0u);
+  }
 
   ShutdownLogging();
   std::filesystem::remove_all(dir);

@@ -212,7 +212,8 @@ struct HostSession::Impl {
   };
 
   explicit Impl(HostSessionOptions input_options)
-      : options(std::move(input_options)) {}
+      : options(std::move(input_options)),
+        hardware_encoder_(options.hardware_encoder) {}
 
   ~Impl() {
     timer_stop_.store(true);
@@ -859,8 +860,14 @@ struct HostSession::Impl {
   }
 
   void StartControllerSession(const std::string& controller) {
+    bool hardware_encoder = true;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      hardware_encoder = hardware_encoder_;
+    }
     neortc::RuntimeConfig runtime_config;
     runtime_config.logger = &rtc_logger_;
+    runtime_config.video.hardware_encoder = hardware_encoder;
     auto runtime_result = neortc::Runtime::Create(runtime_config);
     if (!runtime_result) {
       SetSessionError("failed to create RTC runtime: " +
@@ -1296,17 +1303,52 @@ struct HostSession::Impl {
     if (schedulers.empty()) {
       return;
     }
-    neortc::NativeVideoBuffer native;
-    native.type = "cvpixelbuffer";
-    native.handle = frame.native_handle;
-    native.ownership = frame.buffer_ref;
-    native.width = frame.width;
-    native.height = frame.height;
-    native.format = frame.format == platform::ScreenFrameFormat::Nv12
-                        ? neortc::PixelFormat::NV12
-                        : neortc::PixelFormat::BGRA;
-    native.timestamp = frame.timestamp;
-    auto video_frame = neortc::VideoFrame::FromNative(native);
+    neortc::Result<neortc::VideoFrame> video_frame =
+        neortc::Error{neortc::ErrorCode::InvalidState,
+                      "captured frame has no pixel data"};
+    if (frame.data != nullptr && frame.width > 0 && frame.height > 0) {
+      if (frame.format == platform::ScreenFrameFormat::Nv12) {
+        const int chroma_width = (frame.width + 1) / 2;
+        const int chroma_height = (frame.height + 1) / 2;
+        if (frame.stride_y >= frame.width &&
+            frame.stride_uv >= chroma_width) {
+          const auto y_bytes =
+              static_cast<size_t>(frame.stride_y) * frame.height;
+          const auto uv_bytes =
+              static_cast<size_t>(frame.stride_uv) * chroma_height;
+          video_frame = neortc::VideoFrame::FromNV12(
+              frame.width, frame.height,
+              std::span<const uint8_t>(frame.data, y_bytes),
+              std::span<const uint8_t>(frame.data + y_bytes, uv_bytes),
+              frame.stride_y, frame.stride_uv, frame.timestamp);
+        }
+      } else if (frame.data_stride >= frame.width * 4) {
+        video_frame = neortc::VideoFrame::FromBGRA(
+            frame.width, frame.height,
+            std::span<const uint8_t>(
+                frame.data,
+                static_cast<size_t>(frame.data_stride) * frame.height),
+            frame.data_stride, frame.timestamp);
+      }
+    } else {
+      neortc::NativeVideoBuffer native;
+#if defined(__APPLE__)
+      native.type = "cvpixelbuffer";
+#elif defined(_WIN32)
+      native.type = "d3d11_texture";
+#else
+      native.type = "dma_buf";
+#endif
+      native.handle = frame.native_handle;
+      native.ownership = frame.buffer_ref;
+      native.width = frame.width;
+      native.height = frame.height;
+      native.format = frame.format == platform::ScreenFrameFormat::Nv12
+                          ? neortc::PixelFormat::NV12
+                          : neortc::PixelFormat::BGRA;
+      native.timestamp = frame.timestamp;
+      video_frame = neortc::VideoFrame::FromNative(native);
+    }
     if (!video_frame) {
       return;
     }
@@ -1543,6 +1585,21 @@ struct HostSession::Impl {
                    platform::HasInputInjectionPermission())
                       ? "ready"
                       : "permission_denied";
+  }
+
+  void SetHardwareEncoder(bool enabled) {
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      changed = hardware_encoder_ != enabled;
+      hardware_encoder_ = enabled;
+    }
+    if (changed) {
+      observability::Info("hostd", "video.hardware_encoder",
+                          "Hardware encoder preference updated",
+                          {{"enabled", enabled}});
+      Notify();
+    }
   }
 
   void SetDiagnosticsEnabled(bool enabled) {
@@ -1803,6 +1860,7 @@ struct HostSession::Impl {
   HostSessionOptions options;
   mutable std::mutex mutex;
   bool running = false;
+  bool hardware_encoder_ = true;
   std::string session_id;
   std::string pairing_code;
   std::string host_token;
@@ -1865,6 +1923,10 @@ void HostSession::RefreshPermissions() { impl_->RefreshPermissions(); }
 
 void HostSession::SetDiagnosticsEnabled(bool enabled) {
   impl_->SetDiagnosticsEnabled(enabled);
+}
+
+void HostSession::SetHardwareEncoder(bool enabled) {
+  impl_->SetHardwareEncoder(enabled);
 }
 
 nlohmann::json HostSession::DiagnosticsSnapshot() const {

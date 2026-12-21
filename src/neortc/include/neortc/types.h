@@ -52,9 +52,17 @@ struct SessionConfig {
   IceConfig ice;
 };
 
+struct VideoCodecConfig {
+  // Prefer hardware H.264 when available; automatically falls back to the
+  // software implementation if hardware initialization fails.
+  bool hardware_encoder = true;
+  bool hardware_decoder = true;
+};
+
 struct RuntimeConfig {
   Executor* executor = nullptr;  // nullptr -> NeoRtc internal callback thread
   Logger* logger = nullptr;
+  VideoCodecConfig video;
 };
 
 }  // namespace neortc

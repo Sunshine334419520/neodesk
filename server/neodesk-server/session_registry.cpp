@@ -6,14 +6,31 @@
 #include <string>
 #include <utility>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 namespace neodesk::server {
 namespace {
 
 std::string RandomHex(std::size_t bytes) {
   std::vector<std::uint8_t> data(bytes);
+  bool filled_ok = false;
+#if defined(_WIN32)
+  filled_ok = ::BCryptGenRandom(
+                  nullptr, data.data(), static_cast<ULONG>(data.size()),
+                  BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
   const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
     std::size_t filled = 0;
@@ -25,7 +42,10 @@ std::string RandomHex(std::size_t bytes) {
       filled += static_cast<std::size_t>(n);
     }
     ::close(fd);
-  } else {
+    filled_ok = filled == data.size();
+  }
+#endif
+  if (!filled_ok) {
     for (auto& byte : data) {
       byte = static_cast<std::uint8_t>(std::rand() & 0xFF);
     }

@@ -1,0 +1,23 @@
+From: NeoDesk Developers
+Subject: [PATCH] build: use the dynamic CRT for Windows desktop builds
+
+libwebrtc is linked into NeoDesk executables built with the MSVC dynamic CRT
+and the prebuilt Slint runtime (MSVCP140/VCRUNTIME140). Building WebRTC with
+the static CRT would link two CRT implementations into the same process and
+risk cross-CRT allocation/free bugs.
+
+diff --git a/build/config/win/BUILD.gn b/build/config/win/BUILD.gn
+index 4e2a6f7..8f4f3e2 100644
+--- a/build/config/win/BUILD.gn
++++ b/build/config/win/BUILD.gn
+@@ -544,8 +544,8 @@ config("default_crt") {
+       # CRT in Visual Studio releases related to Windows store applications.
+       configs = [ ":dynamic_crt" ]
+     } else {
+-      # Desktop Windows: static CRT.
+-      configs = [ ":static_crt" ]
++      # NeoDesk links libwebrtc into a dynamic-CRT MSVC application.
++      configs = [ ":dynamic_crt" ]
+     }
+   }
+ }

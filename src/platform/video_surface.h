@@ -9,8 +9,9 @@ namespace neodesk::platform {
 enum class NativeFrameKind {
   CvPixelBuffer,  // macOS: CVPixelBufferRef (IOSurface-backed)
   CpuI420,        // CPU planar I420; surface copies/upload before returning
-  D3D11Texture,   // Windows: ID3D11Texture2D* (planned)
+  D3D11Texture,   // Windows: ID3D11Texture2D*
   DmaBuf,         // Linux: DMA-BUF fd/descriptor (planned)
+  CpuPacked,      // CPU packed pixels described by ScreenFrame::data
 };
 
 // Borrowed frame handle for one SubmitFrame() call. The surface retains or
@@ -89,7 +90,8 @@ class VideoSurface {
  public:
   virtual ~VideoSurface() = default;
 
-  // native_window_view: platform native view (NSView* on macOS). Idempotent.
+  // native_window_view: platform native view (NSView* on macOS, HWND on
+  // Windows). Idempotent.
   virtual bool Attach(void* native_window_view) = 0;
   virtual void Detach() = 0;
   virtual bool IsAttached() const = 0;
@@ -107,7 +109,7 @@ class VideoSurface {
   virtual VideoSurfaceStats Stats() const = 0;
 };
 
-// Platform native implementation (Metal on macOS).
+// Platform native implementation (Metal on macOS, D3D11 on Windows).
 std::unique_ptr<VideoSurface> CreateNativeVideoSurface();
 
 }  // namespace neodesk::platform

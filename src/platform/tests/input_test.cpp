@@ -35,7 +35,7 @@ TEST(PlatformInputTest, HidKeyMappingRoundTrip) {
 
 TEST(PlatformInputTest, InjectorRejectsInvalidButtonWithoutPermission) {
   auto injector_result = CreateInputInjector();
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(_WIN32)
   ASSERT_FALSE(injector_result.has_value());
   EXPECT_EQ(injector_result.error().code, InputErrorCode::Unsupported);
   return;
@@ -46,10 +46,15 @@ TEST(PlatformInputTest, InjectorRejectsInvalidButtonWithoutPermission) {
       true, static_cast<MouseButton>(0), 100, 100, 0, 0);
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().code, InputErrorCode::InvalidArgument);
+#if defined(__APPLE__)
   if (!HasInputInjectionPermission()) {
     auto denied = injector->InjectMouseMove(100, 100, 0, 0);
     ASSERT_FALSE(denied.has_value());
     EXPECT_EQ(denied.error().code, InputErrorCode::PermissionDenied);
+  }
+#endif
+  if (HasInputInjectionPermission()) {
+    injector->ReleaseAll();
   }
 #endif
 }
@@ -57,6 +62,9 @@ TEST(PlatformInputTest, InjectorRejectsInvalidButtonWithoutPermission) {
 TEST(PlatformInputTest, CapturePermissionQuery) {
 #if defined(__APPLE__)
   (void)HasInputCapturePermission();
+#elif defined(_WIN32)
+  EXPECT_TRUE(HasInputCapturePermission());
+  EXPECT_TRUE(RequestInputCapturePermission());
 #else
   EXPECT_FALSE(HasInputCapturePermission());
   EXPECT_FALSE(RequestInputCapturePermission());
@@ -65,7 +73,7 @@ TEST(PlatformInputTest, CapturePermissionQuery) {
 
 TEST(PlatformInputTest, CaptureRejectsEmptyCallback) {
   auto capture_result = CreateInputCapture();
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(_WIN32)
   ASSERT_FALSE(capture_result.has_value());
   EXPECT_EQ(capture_result.error().code, InputErrorCode::Unsupported);
 #else

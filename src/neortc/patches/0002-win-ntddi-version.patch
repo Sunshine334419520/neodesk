@@ -1,0 +1,23 @@
+From: NeoDesk Developers
+Subject: [PATCH] build: use NTDDI_WIN11_GE for Windows 11 SDK 10.0.26100
+
+WebRTC's pinned build config targets NTDDI_WIN11_BR, which is only defined by
+the newer Windows 11 SDK (10.0.28000). Machines with the Windows 11 24H2 SDK
+(10.0.26100) define NTDDI_WIN11_GE instead; leaving NTDDI_WIN11_BR undefined
+makes NTDDI_VERSION evaluate to 0 and breaks core SDK headers such as
+minwinbase.h. NTDDI_WIN11_GE is also defined by newer SDKs, so use it as the
+portable baseline.
+
+diff --git a/build/config/win/BUILD.gn b/build/config/win/BUILD.gn
+index 7e1e8e4..4e2a6f7 100644
+--- a/build/config/win/BUILD.gn
++++ b/build/config/win/BUILD.gn
+@@ -306,7 +306,7 @@ config("winver") {
+ # manually override this config for their compiles.
+ config("winver") {
+   defines = [
+-    "NTDDI_VERSION=NTDDI_WIN11_BR",
++    "NTDDI_VERSION=NTDDI_WIN11_GE",
+ 
+     # We can't say `=_WIN32_WINNT_WIN10` here because some files do
+     # `#if WINVER < 0x0600` without including windows.h before,

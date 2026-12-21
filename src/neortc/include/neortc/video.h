@@ -88,7 +88,8 @@ class VideoFrame {
   VideoFrameTiming timing() const noexcept;
 
   // CPU plane access. Precondition: memory_type() == Cpu and index < plane_count.
-  // CPU planes are stored tightly packed (stride == row bytes).
+  // Use stride(index) for the row pitch; zero-copy decoded CPU buffers may use
+  // padded strides larger than the visible row width.
   std::size_t plane_count() const noexcept;
   std::span<const uint8_t> plane(size_t index) const noexcept;
   int stride(size_t index) const noexcept;

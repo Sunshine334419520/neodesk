@@ -53,13 +53,18 @@ pimpl 隔离 libwebrtc 头文件与宏；顶层目录 `src/neortc/`，可独立 
 | `use_custom_libcxx` | `false` | 使用系统 libc++（`std::__1`），与 CMake 构建的 Neodesk 目标保持同一 std ABI |
 | `clang_use_unsafe_buffers_plugin` | `false` | 非 custom libc++ 时关闭 Chromium unsafe-buffers 插件，避免系统头文件触发 `-Werror` |
 | `is_component_build` | 不支持 | WebRTC standalone 不支持 component build；目标 `webrtc` 为完整静态库 `libwebrtc.a` |
-| Windows `is_clang` | 必须为 `true` | `rtc_use_h264` 在 Windows 上不支持 MSVC |
+| Windows `is_clang` | 默认 `true` | 使用 WebRTC DEPS 提供的 Chromium clang-cl；`rtc_use_h264` 在 Windows 上不支持 MSVC |
+| Windows CRT | 动态 CRT（`/MD`，由补丁 0003 配置） | 与 NeoDesk 顶层 Release 构建及 Slint MSVC 预编译运行库（MSVCP140/VCRUNTIME140）保持一致，避免同一进程链接两套 CRT |
+| Windows SDK | 自动探测已安装版本 | 补丁 0001/0002 允许 `bootstrap_webrtc.py` 通过 `NEORT_WINDOWS_SDK_VERSION` 选择本机 SDK，并兼容未定义 `NTDDI_WIN11_BR` 的 Windows 11 SDK 10.0.26100 |
 
 注意事项：
 
-- macOS 的 VideoToolbox 硬件 H.264 编码/解码走 `sdk/objc` 的 `RTCDefaultVideoEncoderFactory` / `RTCDefaultVideoDecoderFactory`（ObjC），
-  通过 `ObjCToNativeVideoEncoderFactory` / 对应 decoder 适配为 `VideoEncoderFactory` / `VideoDecoderFactory` 注入；
-  需要 Objective-C++ 适配代码与相应 framework 链接，待 P2 验证。
+- 硬件 H.264 编解码由 NeoRtc 自己实现并注入 `VideoEncoderFactory` / `VideoDecoderFactory`：
+  - macOS：VideoToolbox C API（`VTCompressionSession` / `VTDecompressionSession`），支持直接消费 `CVPixelBuffer` 原生帧；
+  - Windows：Media Foundation 硬件 MFT（`MFTEnumEx(..., MFT_ENUM_FLAG_HARDWARE, ...)`，NV12 输入 / H.264 输出）；
+  - 统一由 `FallbackVideoEncoder` / `FallbackVideoDecoder` 包装：硬件初始化或配置失败时自动回退 OpenH264 / FFmpeg 软件实现。
+- 控制开关位于 `RuntimeConfig::video`（`VideoCodecConfig`）：`hardware_encoder` / `hardware_decoder`，默认均为 `true`；Hostd/Controller 通过各自 Runtime 配置传入，设置界面可分别切换。
+- 硬件解码当前输出 CPU I420（NV12/CVPixelBuffer 经 libyuv 转换），再经现有 VideoSink/VideoSurface 呈现；原生 GPU 帧直通列为后续优化。
 - H.264 涉及专利/许可（OpenH264、FFmpeg）；对外分发前需评估。
 - 我们自己的 C++ 代码默认开启 RTTI/异常编译；libwebrtc 默认关闭，pimpl 边界两侧不传播异常与 RTTI 使用。
 - `gn` / `ninja` 使用 WebRTC DEPS 自带的 `buildtools/<platform>/gn` 与 `third_party/ninja/ninja`。
@@ -363,7 +368,7 @@ struct VideoPublishOptions {
   （CPU 帧转换在调用线程完成；原生帧直接包装平台句柄）→ `VideoTrackSource` → libwebrtc 编码器
   （`RemoteDesktop` profile / content hint）→ SRTP。
 - 收帧：libwebrtc 解码器 → 内部 `VideoSinkInterface` → 最新帧合并 → Executor 回调 → `VideoSink::OnFrame`。
-- 编码器/解码器默认使用注入的工厂；macOS 上优先 VideoToolbox 硬件工厂，软件编解码作为回退。
+- 编码器/解码器由 `media/video_codec_factories.cpp` 创建：H.264 在 `hardware_*` 开启时优先使用平台硬件编解码（macOS VideoToolbox / Windows Media Foundation），否则或失败时回退 OpenH264 / FFmpeg；VP8/VP9 仍走 libvpx 适配器。
 - 背压：采集侧过载丢帧（返回 `Dropped`）；解码侧最新帧合并，队列有界。
 
 ## 7. 错误、日志、统计

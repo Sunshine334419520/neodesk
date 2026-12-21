@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -106,12 +107,36 @@ def patch_info(patches_dir: Path) -> tuple[list[Path], str]:
     return files, digest.hexdigest()
 
 
+def detect_windows_sdk_version() -> str | None:
+    """Finds an installed Windows SDK version (Include + Lib present)."""
+    kit_root = Path(
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    ) / "Windows Kits" / "10"
+    include_root = kit_root / "Include"
+    lib_root = kit_root / "Lib"
+    if not include_root.is_dir():
+        return None
+    versions = []
+    for entry in include_root.iterdir():
+        if (entry.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", entry.name)
+                and (lib_root / entry.name).is_dir()):
+            versions.append(entry.name)
+    if not versions:
+        return None
+    return max(versions, key=lambda v: tuple(int(part) for part in v.split(".")))
+
+
 def tool_env(depot_tools: Path) -> dict[str, str]:
     env = os.environ.copy()
     env["PATH"] = str(depot_tools) + os.pathsep + env.get("PATH", "")
     env["DEPOT_TOOLS_UPDATE"] = "0"
     if platform.system() == "Windows":
         env.setdefault("DEPOT_TOOLS_WIN_TOOLCHAIN", "0")
+        if "NEORT_WINDOWS_SDK_VERSION" not in env:
+            sdk_version = detect_windows_sdk_version()
+            if sdk_version:
+                env["NEORT_WINDOWS_SDK_VERSION"] = sdk_version
+                log(f"using installed Windows SDK {sdk_version}")
     return env
 
 
@@ -189,7 +214,8 @@ def main() -> int:
     out_rel = f"out/neortc-{tag}"
     out_dir = src_dir / out_rel
     artifact_dir = cache_dir / "artifacts" / tag
-    artifact = artifact_dir / "libwebrtc.a"
+    artifact_name = "webrtc.lib" if platform.system() == "Windows" else "libwebrtc.a"
+    artifact = artifact_dir / artifact_name
     stamp_path = cache_dir / ".neortc" / "webrtc.stamp"
 
     patches, patches_sha = patch_info(neortc_dir / "patches")
@@ -228,17 +254,16 @@ def main() -> int:
     if head != commit or not synced:
         gclient = depot_tools / ("gclient.bat" if platform.system() == "Windows" else "gclient")
         log(f"syncing WebRTC source and DEPS (current HEAD: {head or 'none'})")
-        run(
-            [
-                str(gclient), "sync",
-                "--revision", f"src@{commit}",
-                "--no-history",
-                "--force",
-                "--jobs", str(args.jobs),
-            ],
-            cwd=cache_dir,
-            env=env,
-        )
+        gclient_cmd = [
+            str(gclient), "sync",
+            "--revision", f"src@{commit}",
+            "--no-history",
+            "--force",
+            "--jobs", str(args.jobs),
+        ]
+        if platform.system() == "Windows":
+            gclient_cmd = ["cmd", "/c", *gclient_cmd]
+        run(gclient_cmd, cwd=cache_dir, env=env)
     else:
         log(f"WebRTC DEPS already synced ({commit[:12]})")
     head = git_head(src_dir, env)
@@ -250,6 +275,11 @@ def main() -> int:
     # Always start from a pristine pinned tree before applying our patch set.
     run(["git", "-C", str(src_dir), "reset", "--hard", commit], env=env)
     run(["git", "-C", str(src_dir), "clean", "-fd"], env=env)
+    # Chromium's `build` directory is a nested DEPS checkout ignored by the
+    # top-level WebRTC repo; revert our build-script patches there as well.
+    nested_build = src_dir / "build"
+    if (nested_build / ".git").exists():
+        run(["git", "-C", str(nested_build), "checkout", "--", "."], env=env)
 
     for patch in patches:
         log(f"applying patch: {patch.name}")

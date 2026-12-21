@@ -65,7 +65,19 @@ if(NEORT_C_BUILD_WEBRTC_LIB)
     src/engine/data_channel_impl.cpp
     src/engine/video_track_source.cpp
     src/engine/remote_video_track_impl.cpp
+    src/media/hardware_video_codec.cpp
+    src/media/video_codec_factories.cpp
   )
+  if(APPLE)
+    enable_language(OBJCXX)
+    target_sources(neortc PRIVATE src/media/hardware_video_codec_mac.mm)
+    set_source_files_properties(src/media/hardware_video_codec_mac.mm
+      PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  elseif(WIN32)
+    target_sources(neortc PRIVATE src/media/hardware_video_codec_win.cpp)
+  else()
+    target_sources(neortc PRIVATE src/media/hardware_video_codec_stub.cpp)
+  endif()
   add_library(NeoRtc::neortc ALIAS neortc)
   target_include_directories(neortc
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -83,11 +95,10 @@ if(NEORT_C_BUILD_WEBRTC_LIB)
   target_compile_features(neortc PUBLIC cxx_std_20)
   add_dependencies(neortc neortc_fetch_webrtc)
 
-  # Match the release GN configuration used to build libwebrtc.a so inline
+  # Match the release GN configuration used to build libwebrtc so inline
   # WebRTC header layouts/assertions stay ABI-compatible.
   target_compile_definitions(neortc PRIVATE
     NDEBUG
-    WEBRTC_POSIX
     WEBRTC_HAVE_SCTP
     WEBRTC_ENABLE_PROTOBUF=1
     WEBRTC_STRICT_FIELD_TRIALS=0
@@ -97,6 +108,9 @@ if(NEORT_C_BUILD_WEBRTC_LIB)
     ABSL_ALLOCATOR_NOTHROW=1
     WEBRTC_NON_STATIC_TRACE_EVENT_HANDLERS=0
   )
+  if(NOT WIN32)
+    target_compile_definitions(neortc PRIVATE WEBRTC_POSIX)
+  endif()
   if(APPLE)
     target_compile_definitions(neortc PRIVATE WEBRTC_MAC)
     target_compile_options(neortc PRIVATE
@@ -122,8 +136,29 @@ if(NEORT_C_BUILD_WEBRTC_LIB)
     target_compile_definitions(neortc PRIVATE WEBRTC_LINUX)
     target_link_libraries(neortc PRIVATE dl pthread)
   elseif(WIN32)
-    target_compile_definitions(neortc PRIVATE WEBRTC_WIN)
-    target_link_libraries(neortc PRIVATE winmm ws2_32 secur32 crypt32)
+    target_compile_definitions(neortc PRIVATE WEBRTC_WIN NOMINMAX)
+    target_link_libraries(neortc PRIVATE
+      advapi32
+      amstrmid
+      bcrypt
+      crypt32
+      d3d11
+      dmoguids
+      dxgi
+      dxguid
+      iphlpapi
+      mfplat
+      mfuuid
+      msdmo
+      ole32
+      secur32
+      shlwapi
+      strmiids
+      user32
+      winmm
+      wmcodecdspuuid
+      ws2_32
+    )
   endif()
 endif()
 

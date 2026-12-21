@@ -20,6 +20,7 @@ using namespace std::chrono_literals;
 using neodesk::platform::CreateScreenCapturer;
 using neodesk::platform::HasScreenCapturePermission;
 using neodesk::platform::ListDisplays;
+using neodesk::platform::NativeFrameKind;
 using neodesk::platform::ScreenCaptureConfig;
 using neodesk::platform::ScreenCaptureErrorCode;
 using neodesk::platform::ScreenCapturer;
@@ -28,12 +29,18 @@ using neodesk::platform::ScreenFrameFormat;
 
 TEST(ScreenCaptureTest, ListDisplaysHasValidGeometry) {
   auto displays = ListDisplays();
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(_WIN32)
   ASSERT_FALSE(displays.has_value());
   EXPECT_EQ(displays.error().code, ScreenCaptureErrorCode::Unsupported);
   return;
 #else
-  ASSERT_TRUE(displays.has_value()) << displays.error().message;
+  if (!displays.has_value()) {
+#if defined(_WIN32)
+    GTEST_SKIP() << displays.error().message;
+#else
+    FAIL() << displays.error().message;
+#endif
+  }
   ASSERT_FALSE(displays->empty());
   int primary_count = 0;
   for (const auto& display : *displays) {
@@ -52,9 +59,19 @@ TEST(ScreenCaptureTest, ListDisplaysHasValidGeometry) {
 #endif
 }
 
+TEST(ScreenCaptureTest, PermissionQuery) {
+#if defined(__APPLE__)
+  (void)HasScreenCapturePermission();
+#elif defined(_WIN32)
+  EXPECT_TRUE(HasScreenCapturePermission());
+#else
+  EXPECT_FALSE(HasScreenCapturePermission());
+#endif
+}
+
 TEST(ScreenCaptureTest, RejectsInvalidStartArguments) {
   auto capturer_result = CreateScreenCapturer();
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(_WIN32)
   ASSERT_FALSE(capturer_result.has_value());
   EXPECT_EQ(capturer_result.error().code,
             ScreenCaptureErrorCode::Unsupported);
@@ -98,10 +115,10 @@ TEST(ScreenCaptureTest, RejectsInvalidStartArguments) {
 #endif
 }
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
 TEST(ScreenCaptureTest, CapturesScreenFramesWhenPermitted) {
   if (!HasScreenCapturePermission()) {
-    GTEST_SKIP() << "Screen Recording permission is not granted";
+    GTEST_SKIP() << "Screen capture permission is not granted";
   }
   auto capturer_result = CreateScreenCapturer();
   ASSERT_TRUE(capturer_result.has_value())
@@ -130,7 +147,14 @@ TEST(ScreenCaptureTest, CapturesScreenFramesWhenPermitted) {
       [&](const neodesk::platform::ScreenCaptureError&) {
         errors.fetch_add(1);
       });
+#if defined(_WIN32)
+  if (!start.has_value()) {
+    GTEST_SKIP() << "No interactive desktop for DXGI capture: "
+                 << start.error().message;
+  }
+#else
   ASSERT_TRUE(start.has_value()) << start.error().message;
+#endif
   EXPECT_TRUE(capturer->IsRunning());
 
   auto duplicate = capturer->Start(config, [](const ScreenFrame&) {});
@@ -148,8 +172,6 @@ TEST(ScreenCaptureTest, CapturesScreenFramesWhenPermitted) {
   ASSERT_FALSE(frames.empty()) << "no frame received within timeout";
   const ScreenFrame& frame = frames.front();
   EXPECT_EQ(frame.format, ScreenFrameFormat::Nv12);
-  EXPECT_EQ(frame.native_kind,
-            neodesk::platform::NativeFrameKind::CvPixelBuffer);
   EXPECT_GT(frame.width, 0);
   EXPECT_GT(frame.height, 0);
   EXPECT_LE(frame.width, 640);
@@ -160,8 +182,10 @@ TEST(ScreenCaptureTest, CapturesScreenFramesWhenPermitted) {
   EXPECT_GT(frame.frame_index, 0u);
   EXPECT_NE(frame.timestamp.count(), 0);
   EXPECT_FALSE(frame.display_id.empty());
-  ASSERT_NE(frame.native_handle, nullptr);
   ASSERT_NE(frame.buffer_ref, nullptr);
+#if defined(__APPLE__)
+  EXPECT_EQ(frame.native_kind, NativeFrameKind::CvPixelBuffer);
+  ASSERT_NE(frame.native_handle, nullptr);
   EXPECT_EQ(frame.buffer_ref.get(), frame.native_handle);
 
   CVPixelBufferRef pixel_buffer =
@@ -174,6 +198,12 @@ TEST(ScreenCaptureTest, CapturesScreenFramesWhenPermitted) {
   EXPECT_EQ(CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0), frame.stride_y);
   EXPECT_EQ(CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1), frame.stride_uv);
   EXPECT_TRUE(CVPixelBufferGetIOSurface(pixel_buffer) != nullptr);
+#else
+  EXPECT_EQ(frame.native_kind, NativeFrameKind::CpuPacked);
+  ASSERT_NE(frame.data, nullptr);
+  EXPECT_GE(frame.stride_y, frame.width);
+  EXPECT_GE(frame.stride_uv, frame.width / 2);
+#endif
 
   const auto stats = capturer->Stats();
   EXPECT_GE(stats.captured_frames, frames.size());

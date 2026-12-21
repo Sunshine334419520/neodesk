@@ -43,6 +43,7 @@ class RuntimeImpl final : public Runtime {
   std::unique_ptr<InternalExecutor> owned_executor_;
   Executor* executor_ = nullptr;
   Logger* logger_ = nullptr;
+  VideoCodecConfig video_config_;
   std::unique_ptr<webrtc::Thread> network_thread_;
   std::unique_ptr<webrtc::Thread> signaling_thread_;
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory_;

@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <chrono>
 #include <filesystem>
@@ -13,6 +17,14 @@
 #include "ipc/local_socket.h"
 
 namespace {
+
+int TestProcessId() {
+#if defined(_WIN32)
+  return ::_getpid();
+#else
+  return ::getpid();
+#endif
+}
 
 using neodesk::ipc::Channel;
 using neodesk::ipc::ClientHandshakeConfig;
@@ -32,7 +44,7 @@ struct ChannelPair {
 ChannelPair MakeChannelPair(const std::string& name) {
   const std::string path =
       (std::filesystem::temp_directory_path() /
-       ("neodesk-handshake-" + std::to_string(::getpid()) + "-" + name))
+       ("neodesk-handshake-" + std::to_string(TestProcessId()) + "-" + name))
           .string();
   auto endpoint_result = LocalEndpoint::Listen(path);
   EXPECT_TRUE(endpoint_result.has_value()) << endpoint_result.error().message;

@@ -1,6 +1,6 @@
 # v0 远程控制链路（桌面双端，无浏览器）
 
-> 状态：macOS 垂直切片已实现并验证 · 记录于 2026-12-20
+> 状态：macOS 垂直切片已实现并验证；Windows 采集/输入/GPU 表面/WebRTC 编解码代码已接入并通过编译/非交互桌面测试，交互桌面验证待进行 · 记录于 2026-12-20
 >
 > 本文记录 P0 桌面远程控制链路（不含 web-viewer）的模块职责、数据流与验证方式。
 
@@ -37,7 +37,7 @@ neodesk-hostd (Host) ─── WebRTC P2P ─── neodesk-server (v0 HTTP + WS
 - `src/ui/`：Slint 界面分为主窗口、会话窗口与设置窗口：
   - 主窗口保持极简：左半区始终展示当前配对码（Host 开启被控期间不变，支持多人加入），右半区只保留 Connect 表单；窗口底部状态栏显示连接/参与人数/待审批请求（Approve/Deny）/当前控制者（Revoke）状态，不再占用配对码区域。开启/关闭被控与权限入口统一放在设置窗口
   - 点击 Connect 后创建独立会话窗口：整个内容区铺满远端视频（Metal `VideoSurface`，无固定顶/底栏）；连接中显示居中状态卡片。浮动控件默认折叠为左上角圆形悬浮按钮（sliders 图标），可拖动，点击展开为玻璃质感工具栏，再次点击按钮折叠；展开后展示 host、实时 FPS、分辨率、控制状态、分辨率档位循环按钮（Auto 默认/1080p/720p/480p）、Request/Release control 与 Disconnect。分辨率档位通过 `control.video.config` 下发 Host 重启采集并广播。会话窗口使用 Slint `min-width/min-height` 作为可调整约束并由 C++ 设置初始尺寸（避免 Slint 将根窗口固定为初始宽高导致窗口无法缩放/全屏拉伸）；原生 macOS 标题栏绿色全屏按钮可用（`NSWindowCollectionBehaviorFullScreenPrimary`），Metal 视频视图每帧同步到 Slint 视图 bounds，使窗口缩放与全屏时视频渲染区域跟随调整。控制授予时本地窗口级输入捕获只转发该会话窗口事件（展开的浮动控件区域除外）
-  - 设置窗口（主窗口 Header `Settings`）集中放置 Hosting 开关、系统权限授权与调试诊断信息（session、capture、frames、input、lease、error），主界面不展示调试细节
+  - 设置窗口（主窗口 Header `Settings`）集中放置 Hosting 开关、系统权限授权、视频编解码加速开关（Hardware encoding / Hardware decoding，硬件不可用时自动回退软件，作用于新连接）与调试诊断信息（session、capture、frames、input、lease、error），主界面不展示调试细节
   - macOS 原生窗口统一将标题栏配置为不透明深色（即使 Slint 画布透明用于视频合成）
 - `apps/neodesk-hostd` 新增 `--server-url` / `--host-id` / `--host-name`；`apps/neodesk` 新增 `--server-url`（以及测试用 `--auto-pair`、`--open-settings`）。
 
@@ -70,9 +70,11 @@ neodesk-hostd (Host) ─── WebRTC P2P ─── neodesk-server (v0 HTTP + WS
 
 ## 5. 当前限制与后续
 
-- 仅 macOS 有真实屏幕采集、输入注入、本地输入捕获与 Metal 表面；Windows/Linux 仍为 `Unsupported`
+- macOS 有真实屏幕采集、输入注入、本地输入捕获与 Metal 表面；Windows 已接入 DXGI Desktop Duplication（GPU VideoProcessor 缩放/NV12 转换）、SendInput/HWND 子类化输入注入与捕获、D3D11 flip-model GPU 表面，但交互桌面下的真实采集/输入/视频合成仍需在 Windows 桌面会话验证（SSH session 0 无交互桌面会跳过真实采集测试）；Linux 仍为 `Unsupported`。Windows WebRTC 引擎（clang-cl + Ninja）仍按 `bootstrap_webrtc.py` 构建，首次构建很慢
 - 信令与控制面仅 `ws://`/`http://`，WSS/TLS 与鉴权加固（限速、token 轮换等）待后续；公网 P2P 依赖 STUN，TURN 配置已预留
 - v0 单会话单 Host + 多 Controller（同时仅一人持有控制租约，其余只读）；不支持服务端持久化、多会话、浏览器 `web-viewer`
 - Controller 输入捕获为应用窗口级 `NSEvent` local monitor（不需要额外全局 Input Monitoring 权限），不是全系统全局抓取
 - 权限自动请求：Host 开启被控时自动请求 Screen Recording 与 Accessibility，并在控制请求/批准时再次请求缺失权限；HostSession 定时轮询权限状态，授权后自动更新 `input_state`、推送 `permissions` 状态并启动/恢复采集。Controller 在点击 Request control 以及控制被授予时自动请求输入监听/Input Monitoring 权限（`CGRequestListenEventAccess`）。设置界面始终展示三项权限状态与手动申请按钮。Metal 视频子视图通过 `hitTest` 返回 nil，避免拦截 Slint UI 和输入捕获窗口的鼠标事件
-- 尚未实现剪贴板/文件传输、音频、Agent 执行器与审计落盘；H.264 编码为 OpenH264 软件编码、解码为 FFmpeg H.264（VideoToolbox 硬件工厂待接入）
+- 尚未实现剪贴板/文件传输、音频、Agent 执行器与审计落盘（Agent 后续规划见 [`agent-executor.md`](agent-executor.md)）
+- H.264 编解码支持硬件/软件选择：macOS 使用 VideoToolbox（`VTCompressionSession` / `VTDecompressionSession`），Windows 使用 Media Foundation 硬件 MFT；硬件不可用或初始化失败时自动回退到 OpenH264 软件编码 / FFmpeg 软件解码。设置界面可分别设置 Host 硬件编码和 Controller 硬件解码；两者独立，软件编码的 H.264 码流可被对端硬件解码（已有跨组合测试）
+- 当前 Windows 硬件编码器从 CPU NV12 样本输入 Media Foundation 硬件 MFT（已去掉软件编码 CPU 开销）；macOS 硬件编码器可直接接收采集侧原生 CVPixelBuffer；硬件解码输出转换为 CPU I420 后交给现有 VideoSurface（零拷贝解码显示列为后续优化）

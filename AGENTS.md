@@ -54,6 +54,12 @@ cmake --build build/neobase && ctest --test-dir build/neobase --output-on-failur
 cmake -S src/neortc -B build/neortc -G Ninja -DNEORT_C_BUILD_TESTS=ON
 cmake --build build/neortc --target neortc_error_result_test neortc_api_smoke_test
 ctest --test-dir build/neortc --output-on-failure
+
+# Windows: unified clang-cl (MSVC ABI + MSVC STL) + Ninja, from a VS x64 developer
+# environment with LLVM's clang-cl on PATH. Slint's MSVC prebuilt package is used.
+cmake -S . -B build/win -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DNEODESK_BUILD_NEORTC=OFF
+cmake --build build/win --parallel
+ctest --test-dir build/win --output-on-failure
 ```
 
 - Header-only tests (`neortc_error_result_test`, `neortc_api_smoke_test`) don't link libwebrtc;

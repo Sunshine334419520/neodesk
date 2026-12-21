@@ -115,13 +115,14 @@ class CollectingSink final : public neortc::VideoSink {
   int count_ = 0;
 };
 
-TEST(NeoRtcEngineLoopbackTest, DataChannelAndVideo) {
-  auto host_runtime_result = Runtime::Create(neortc::RuntimeConfig{});
+void RunDataChannelAndVideoLoopback(neortc::RuntimeConfig host_config,
+                                    neortc::RuntimeConfig controller_config) {
+  auto host_runtime_result = Runtime::Create(host_config);
   ASSERT_TRUE(host_runtime_result.has_value())
       << host_runtime_result.error().message;
   auto host_runtime = std::move(*host_runtime_result);
 
-  auto controller_runtime_result = Runtime::Create(neortc::RuntimeConfig{});
+  auto controller_runtime_result = Runtime::Create(controller_config);
   ASSERT_TRUE(controller_runtime_result.has_value())
       << controller_runtime_result.error().message;
   auto controller_runtime = std::move(*controller_runtime_result);
@@ -339,7 +340,9 @@ TEST(NeoRtcEngineLoopbackTest, DataChannelAndVideo) {
   EXPECT_EQ(decoded->memory_type(), neortc::MemoryType::Cpu);
   ASSERT_GE(decoded->plane_count(), 3u);
   ASSERT_FALSE(decoded->plane(0).empty());
-  EXPECT_EQ(decoded->stride(0), 320);
+  // Decoded zero-copy I420 buffers may use a padded stride (for example 384
+  // for a 320px-wide frame on Windows).
+  EXPECT_GE(decoded->stride(0), 320);
 
   // Verify video stats eventually report encoded and decoded frames.
   bool sender_stats_ok = false;
@@ -384,6 +387,26 @@ TEST(NeoRtcEngineLoopbackTest, DataChannelAndVideo) {
   controller.reset();
   host_runtime.reset();
   controller_runtime.reset();
+}
+
+TEST(NeoRtcEngineLoopbackTest, DataChannelAndVideo) {
+  RunDataChannelAndVideoLoopback(neortc::RuntimeConfig{},
+                                 neortc::RuntimeConfig{});
+}
+
+TEST(NeoRtcEngineLoopbackTest, SoftwareH264Codecs) {
+  neortc::RuntimeConfig config;
+  config.video.hardware_encoder = false;
+  config.video.hardware_decoder = false;
+  RunDataChannelAndVideoLoopback(config, config);
+}
+
+TEST(NeoRtcEngineLoopbackTest, SoftwareEncodeHardwareDecode) {
+  neortc::RuntimeConfig host_config;
+  host_config.video.hardware_encoder = false;
+  neortc::RuntimeConfig controller_config;
+  controller_config.video.hardware_decoder = true;
+  RunDataChannelAndVideoLoopback(host_config, controller_config);
 }
 
 }  // namespace

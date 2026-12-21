@@ -7,6 +7,9 @@ target_include_directories(neodesk_server
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 target_link_libraries(neodesk_server
   PUBLIC Neodesk::net Neodesk::protocol Neodesk::observability NeoBase::neobase nlohmann_json::nlohmann_json)
+if(WIN32)
+  target_link_libraries(neodesk_server PUBLIC bcrypt)
+endif()
 target_compile_features(neodesk_server PUBLIC cxx_std_20)
 
 add_executable(neodesk-server main.cpp)

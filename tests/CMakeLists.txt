@@ -12,5 +12,6 @@ target_link_libraries(slint_smoke PRIVATE Slint::Slint)
 set_target_properties(slint_smoke PROPERTIES
   BUILD_RPATH "${NEODESK_SLINT_LIB_DIR}"
 )
+neodesk_copy_slint_runtime(slint_smoke)
 add_test(NAME slint_smoke COMMAND slint_smoke)
 set_tests_properties(slint_smoke PROPERTIES TIMEOUT 20)

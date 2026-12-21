@@ -238,6 +238,7 @@ neodesk/
 - **路径 B（本地执行器）**：Agent 大脑经 `agent` DataChannel 或本地 socket 向 hostd 执行器发结构化请求（无障碍树、元素操作、截图、输入文本等）→ 能力检查（如 `agent.execute`）+ 风险分级 → 低风险直接执行、高风险经 IPC 由 Host UI 弹窗审批 → `platform` 无障碍接口（AXUIElement / UIA / AT-SPI）或注入执行 → 返回结构化结果 + 写审计日志。
 - 结构化操作优先（元素 ID），像素截图作为兜底；审计在 hostd 无条件记录。
 - v0 只预留接口与权限模型（`agent` 通道、操作者 + 能力位建模），Agent 功能实现排到后续版本。
+- 后续将 Agent Executor 定位为通用远端设备能力执行器（通过 Claude Code Skill + MCP/CLI 调用，不绑定具体项目或远程开发场景），详细讨论记录见 [`agent-executor.md`](agent-executor.md)；待核心远程能力完善后再实现。
 
 ## 7. v0 范围与约束（已确认部分）
 

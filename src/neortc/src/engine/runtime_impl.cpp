@@ -1,3 +1,13 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#endif
+
 #include "engine/runtime_impl.h"
 
 #include <algorithm>
@@ -9,16 +19,9 @@
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
 #include "api/create_peerconnection_factory.h"
-#include "api/video_codecs/video_decoder_factory.h"
-#include "api/video_codecs/video_decoder_factory_template.h"
-#include "api/video_codecs/video_decoder_factory_template_libvpx_vp8_adapter.h"
-#include "api/video_codecs/video_decoder_factory_template_libvpx_vp9_adapter.h"
-#include "api/video_codecs/video_decoder_factory_template_open_h264_adapter.h"
-#include "api/video_codecs/video_encoder_factory_template.h"
-#include "api/video_codecs/video_encoder_factory_template_libvpx_vp8_adapter.h"
-#include "api/video_codecs/video_encoder_factory_template_libvpx_vp9_adapter.h"
-#include "api/video_codecs/video_encoder_factory_template_open_h264_adapter.h"
 #include "engine/executor_impl.h"
+#include "media/hardware_video_codec.h"
+#include "media/video_codec_factories.h"
 #include "engine/session_core.h"
 #include "engine/session_impl.h"
 #include "internal/validation.h"
@@ -43,6 +46,19 @@ bool EnsureSslInitialized() {
   return g_ssl_initialized;
 }
 
+#if defined(_WIN32)
+std::once_flag g_winsock_once;
+bool g_winsock_initialized = false;
+
+bool EnsureWinsockInitialized() {
+  std::call_once(g_winsock_once, [] {
+    WSADATA data{};
+    g_winsock_initialized = ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  });
+  return g_winsock_initialized;
+}
+#endif
+
 }  // namespace
 
 Result<std::unique_ptr<Runtime>> RuntimeImpl::Create(RuntimeConfig config) {
@@ -55,7 +71,7 @@ Result<std::unique_ptr<Runtime>> RuntimeImpl::Create(RuntimeConfig config) {
 }
 
 RuntimeImpl::RuntimeImpl(RuntimeConfig config)
-    : logger_(config.logger) {
+    : logger_(config.logger), video_config_(config.video) {
   if (config.executor) {
     executor_ = config.executor;
   } else {
@@ -105,6 +121,12 @@ RuntimeImpl::~RuntimeImpl() {
 }
 
 Result<void> RuntimeImpl::Initialize() {
+#if defined(_WIN32)
+  if (!EnsureWinsockInitialized()) {
+    return Error{ErrorCode::Internal,
+                 "failed to initialize Winsock"};
+  }
+#endif
   if (!EnsureSslInitialized()) {
     return Error{ErrorCode::Internal,
                  "failed to initialize WebRTC SSL adapter"};
@@ -127,14 +149,19 @@ Result<void> RuntimeImpl::Initialize() {
                  "failed to start WebRTC signaling thread"};
   }
 
-  auto encoder_factory = std::make_unique<webrtc::VideoEncoderFactoryTemplate<
-      webrtc::OpenH264EncoderTemplateAdapter,
-      webrtc::LibvpxVp8EncoderTemplateAdapter,
-      webrtc::LibvpxVp9EncoderTemplateAdapter>>();
-  auto decoder_factory = std::make_unique<webrtc::VideoDecoderFactoryTemplate<
-      webrtc::OpenH264DecoderTemplateAdapter,
-      webrtc::LibvpxVp8DecoderTemplateAdapter,
-      webrtc::LibvpxVp9DecoderTemplateAdapter>>();
+  auto encoder_factory = CreateNeoVideoEncoderFactory(video_config_);
+  auto decoder_factory = CreateNeoVideoDecoderFactory(video_config_);
+  if (logger_) {
+    const HardwareCodecInfo hw = QueryPlatformHardwareH264Info();
+    logger_->Log(
+        LogLevel::Info, "video.codec_config",
+        "video codec configuration: hardware_encoder=" +
+            std::string(video_config_.hardware_encoder ? "on" : "off") +
+            " (available=" + (hw.encoder_available ? "yes" : "no") +
+            "), hardware_decoder=" +
+            std::string(video_config_.hardware_decoder ? "on" : "off") +
+            " (available=" + (hw.decoder_available ? "yes" : "no") + ")");
+  }
 
   factory_ = webrtc::CreatePeerConnectionFactory(
       network_thread_.get(), signaling_thread_.get(), /*default_adm=*/nullptr,

@@ -25,8 +25,13 @@ endif()
 
 set(NEORT_C_PLATFORM_TAG "${_neortc_os}-${_neortc_arch}")
 set(NEORT_C_WEBRTC_OUT_REL "out/neortc-${NEORT_C_PLATFORM_TAG}")
+if(WIN32)
+  set(_neortc_webrtc_lib_name "webrtc.lib")
+else()
+  set(_neortc_webrtc_lib_name "libwebrtc.a")
+endif()
 set(NEORT_C_WEBRTC_ARTIFACT
-    "${NEORT_C_WEBRTC_DIR}/artifacts/${NEORT_C_PLATFORM_TAG}/libwebrtc.a")
+    "${NEORT_C_WEBRTC_DIR}/artifacts/${NEORT_C_PLATFORM_TAG}/${_neortc_webrtc_lib_name}")
 set(NEORT_C_WEBRTC_STAMP "${NEORT_C_WEBRTC_DIR}/.neortc/webrtc.stamp")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)

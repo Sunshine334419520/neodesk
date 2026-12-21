@@ -17,6 +17,8 @@ struct HostSessionOptions {
   std::string server_url;  // ws://host:port
   std::string host_id = "host";
   std::string host_name = "NeoDesk Host";
+  // Prefer Media Foundation/VideoToolbox H.264 encoding for new peers.
+  bool hardware_encoder = true;
   std::function<platform::ScreenCaptureResult<
       std::unique_ptr<platform::ScreenCapturer>>()>
       create_capturer;
@@ -47,6 +49,9 @@ class HostSession {
 
   // Diagnostics recording toggle (detailed per-frame/latency metrics).
   void SetDiagnosticsEnabled(bool enabled);
+
+  // Applies to sessions created for new peers.
+  void SetHardwareEncoder(bool enabled);
 
   // Real-mode state fields (merged into HostdService state snapshot).
   nlohmann::json Snapshot() const;

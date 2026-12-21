@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -15,6 +19,14 @@
 #include "ipc/client.h"
 
 namespace {
+
+int TestProcessId() {
+#if defined(_WIN32)
+  return ::_getpid();
+#else
+  return ::getpid();
+#endif
+}
 
 using namespace std::chrono_literals;
 using neodesk::hostd::HostdService;
@@ -35,7 +47,7 @@ using neodesk::ipc::ServerHandshakeConfig;
 
 std::string TempSocketPath(const char* name) {
   return (std::filesystem::temp_directory_path() /
-          ("neodesk-hostd-" + std::to_string(::getpid()) + "-" + name + ".sock"))
+          ("neodesk-hostd-" + std::to_string(TestProcessId()) + "-" + name + ".sock"))
       .string();
 }
 
@@ -120,7 +132,7 @@ TEST(HostdServiceTest, EnableIncomingApproveRevokeFlowOverIpc) {
   IpcClient::Options client_options;
   client_options.socket_path = socket_path;
   client_options.handshake.client_name = "neodesk-ui";
-  client_options.handshake.pid = ::getpid();
+  client_options.handshake.pid = TestProcessId();
   client_options.handshake.token = "test-token";
   client_options.handshake.timeout = 500ms;
   client_options.reconnect.enabled = true;
@@ -159,6 +171,24 @@ TEST(HostdServiceTest, EnableIncomingApproveRevokeFlowOverIpc) {
   ASSERT_TRUE(status.has_value()) << status.error().message;
   EXPECT_EQ(status->at("enabled").get<bool>(), false);
   EXPECT_EQ(status->at("capture").at("state").get<std::string>(), "disabled");
+
+  auto prefs = client->Call("host.set_video_preferences",
+                            {{"hardware_encoder", false}}, 1000ms);
+  ASSERT_TRUE(prefs.has_value()) << prefs.error().message;
+  EXPECT_EQ(prefs->at("video").at("hardware_encoder").get<bool>(), false);
+  status = client->Call("host.status", nlohmann::json::object(), 1000ms);
+  ASSERT_TRUE(status.has_value()) << status.error().message;
+  EXPECT_EQ(status->at("video").at("hardware_encoder").get<bool>(), false);
+  auto invalid_prefs =
+      client->Call("host.set_video_preferences", nlohmann::json::object(),
+                   1000ms);
+  ASSERT_FALSE(invalid_prefs.has_value());
+  EXPECT_EQ(invalid_prefs.error().code, ErrorCode::RemoteError);
+  auto prefs_enabled = client->Call("host.set_video_preferences",
+                                    {{"hardware_encoder", true}}, 1000ms);
+  ASSERT_TRUE(prefs_enabled.has_value()) << prefs_enabled.error().message;
+  EXPECT_EQ(prefs_enabled->at("video").at("hardware_encoder").get<bool>(),
+            true);
 
   // Incoming request while disabled is rejected.
   auto rejected = client->Call("host.debug_incoming_request",

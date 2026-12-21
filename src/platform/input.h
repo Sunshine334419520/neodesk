@@ -34,15 +34,18 @@ enum class MouseButton : std::uint8_t {
   Forward = 5,
 };
 
+// macOS: Accessibility (CGEventPost) permission. Windows: always true for a
+// user-session process (UIPI still applies to elevated target windows).
 bool HasInputInjectionPermission();
 bool RequestInputInjectionPermission();
 // Controller-side input capture permission (macOS: Input Monitoring /
 // listen-event access). Local in-window capture works without it, but we
-// request it automatically when control is requested/granted.
+// request it automatically when control is requested/granted. Windows window
+// subclass capture needs no permission and reports true.
 bool HasInputCapturePermission();
 bool RequestInputCapturePermission();
 
-// Host-side input injector (macOS CGEventPost). Thread-safe.
+// Host-side input injector (macOS CGEventPost, Windows SendInput). Thread-safe.
 class InputInjector {
  public:
   virtual ~InputInjector() = default;
@@ -99,8 +102,8 @@ struct CapturedInputEvent {
   std::uint8_t buttons = 0;
 };
 
-// Controller-side local input capture (macOS NSEvent local monitor).
-// Callbacks are invoked on the UI/main thread.
+// Controller-side local input capture (macOS NSEvent local monitor, Windows
+// HWND subclass). Callbacks are invoked on the UI/main thread.
 class InputCapture {
  public:
   using Callback = std::function<void(const CapturedInputEvent&)>;
@@ -111,7 +114,8 @@ class InputCapture {
   virtual void SetEnabled(bool enabled) = 0;
   virtual bool IsEnabled() const = 0;
   // Restricts capture to events from a specific native window view
-  // (NSView* on macOS). Pass nullptr to capture from the key window.
+  // (NSView* on macOS, HWND on Windows). Pass nullptr to capture from the key
+  // window.
   virtual void SetTargetWindow(void* native_window_view) = 0;
 };
 

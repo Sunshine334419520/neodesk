@@ -30,10 +30,27 @@ if(APPLE)
     "-framework CoreFoundation"
     "-framework ScreenCaptureKit"
   )
+elseif(WIN32)
+  target_sources(neodesk_platform PRIVATE
+    windows/screen_capture_dxgi.cpp
+    windows/input_win.cpp
+    windows/video_surface_d3d11.cpp
+  )
+  target_link_libraries(neodesk_platform PUBLIC
+    d3d11
+    d3dcompiler
+    dxgi
+    dwmapi
+    comctl32
+    shcore
+    user32
+    gdi32
+  )
 else()
   target_sources(neodesk_platform PRIVATE
     screen_capture_unsupported.cpp
     input_unsupported.cpp
+    video_surface_unsupported.cpp
   )
 endif()
 
@@ -52,4 +69,11 @@ if(NEODESK_PLATFORM_BUILD_TESTS)
     PRIVATE neodesk_platform NeoBase::neobase GTest::gtest_main)
   target_compile_features(neodesk_platform_input_test PRIVATE cxx_std_20)
   gtest_discover_tests(neodesk_platform_input_test)
+
+  add_executable(neodesk_platform_video_surface_test
+    tests/video_surface_test.cpp)
+  target_link_libraries(neodesk_platform_video_surface_test
+    PRIVATE neodesk_platform NeoBase::neobase GTest::gtest_main)
+  target_compile_features(neodesk_platform_video_surface_test PRIVATE cxx_std_20)
+  gtest_discover_tests(neodesk_platform_video_surface_test)
 endif()

@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -25,6 +29,14 @@
 
 namespace {
 
+int TestProcessId() {
+#if defined(_WIN32)
+  return ::_getpid();
+#else
+  return ::getpid();
+#endif
+}
+
 using namespace std::chrono_literals;
 using neodesk::client::ControllerInputEvent;
 using neodesk::client::ControllerSession;
@@ -46,7 +58,7 @@ using neodesk::platform::ScreenFrameCallback;
 
 std::string TempSocketPath(const char* name) {
   return (std::filesystem::temp_directory_path() /
-          ("neodesk-real-" + std::to_string(::getpid()) + "-" + name + ".sock"))
+          ("neodesk-real-" + std::to_string(TestProcessId()) + "-" + name + ".sock"))
       .string();
 }
 
@@ -168,6 +180,35 @@ class FakeScreenCapturer final : public ScreenCapturer {
           callback_(frame);
           state_->delivered.fetch_add(1);
         }
+      }
+#else
+      constexpr int width = 320;
+      constexpr int height = 180;
+      auto buffer = std::make_shared<std::vector<std::uint8_t>>(
+          static_cast<size_t>(width) * height +
+          static_cast<size_t>(width) * (height / 2), 128);
+      for (int row = 0; row < height; ++row) {
+        for (int col = 0; col < width; ++col) {
+          const bool bar = ((col + index * 8) / 20) % 2 == 0;
+          (*buffer)[static_cast<size_t>(row) * width + col] =
+              bar ? 220 : 50;
+        }
+      }
+      ScreenFrame frame;
+      frame.format = neodesk::platform::ScreenFrameFormat::Nv12;
+      frame.native_kind = neodesk::platform::NativeFrameKind::CpuPacked;
+      frame.data = buffer->data();
+      frame.width = width;
+      frame.height = height;
+      frame.stride_y = width;
+      frame.stride_uv = width;
+      frame.frame_index = state_->captured.fetch_add(1) + 1;
+      frame.timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch());
+      frame.buffer_ref = buffer;
+      if (callback_) {
+        callback_(frame);
+        state_->delivered.fetch_add(1);
       }
 #endif
       ++index;
@@ -315,7 +356,7 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
   IpcClient::Options client_options;
   client_options.socket_path = socket_path;
   client_options.handshake.client_name = "neodesk-ui";
-  client_options.handshake.pid = ::getpid();
+  client_options.handshake.pid = TestProcessId();
   client_options.handshake.token = "test-token";
   client_options.handshake.timeout = 500ms;
   client_options.reconnect.enabled = true;
@@ -342,6 +383,7 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
   controller_options.pairing_code = pairing_code;
   controller_options.participant_id = "controller-1";
   controller_options.display_name = "Alice";
+  controller_options.hardware_decoder = false;
   controller_options.video_sink = &sink;
   std::atomic<int> controller_changes{0};
   controller_options.on_state_changed = [&] { controller_changes++; };
@@ -431,7 +473,9 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
   EXPECT_GT(first_timing.capture_timestamp_us, 0);
   EXPECT_GT(first_timing.receive_timestamp_us, 0);
   EXPECT_GT(first_timing.decode_start_us, 0);
-  EXPECT_GT(first_timing.decode_finish_us, first_timing.decode_start_us);
+  // WebRTC's Windows clock (timeGetTime) has millisecond resolution, so a
+  // very fast decode may report equal start/finish timestamps.
+  EXPECT_GE(first_timing.decode_finish_us, first_timing.decode_start_us);
   EXPECT_LT(first_timing.capture_timestamp_us,
             first_timing.receive_timestamp_us + 5000000);
 
@@ -619,6 +663,100 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
   client->Stop();
   service->Stop();
   server->Stop();
+  std::filesystem::remove(socket_path);
+}
+
+
+TEST(HostdRealSessionTest, SoftwareEncodeHardwareDecodeLoopback) {
+  neodesk::server::SignalingServerOptions server_options;
+  server_options.host = "127.0.0.1";
+  server_options.port = 0;
+  auto server_result =
+      neodesk::server::SignalingServer::Create(server_options);
+  ASSERT_TRUE(server_result.has_value()) << server_result.error().message;
+  auto server = std::move(*server_result);
+  ASSERT_TRUE(server->Start().has_value());
+  const std::string server_url =
+      "ws://127.0.0.1:" + std::to_string(server->port());
+
+  const std::string socket_path = TempSocketPath("hostd-swenc");
+  std::filesystem::remove(socket_path);
+  auto capture_state = std::make_shared<FakeCaptureState>();
+  auto injector_state = std::make_shared<FakeInjectorState>();
+  HostdService::Options service_options;
+  service_options.socket_path = socket_path;
+  service_options.token = "test-token";
+  service_options.handshake_timeout = 500ms;
+  service_options.server_url = server_url;
+  service_options.host_id = "host-sw";
+  service_options.host_name = "Software Host";
+  service_options.create_capturer =
+      [capture_state]() -> ScreenCaptureResult<std::unique_ptr<ScreenCapturer>> {
+    return std::unique_ptr<ScreenCapturer>(
+        std::make_unique<FakeScreenCapturer>(capture_state));
+  };
+  service_options.create_injector =
+      [injector_state]() -> InputResult<std::unique_ptr<InputInjector>> {
+    return std::unique_ptr<InputInjector>(
+        std::make_unique<FakeInjector>(injector_state));
+  };
+  auto service_result = HostdService::Create(service_options);
+  ASSERT_TRUE(service_result.has_value()) << service_result.error().message;
+  auto service = std::move(*service_result);
+  service->Start();
+
+  IpcClient::Options client_options;
+  client_options.socket_path = socket_path;
+  client_options.handshake.client_name = "neodesk-ui";
+  client_options.handshake.pid = TestProcessId();
+  client_options.handshake.token = "test-token";
+  client_options.handshake.timeout = 500ms;
+  client_options.reconnect.enabled = true;
+  client_options.reconnect.initial_delay = 20ms;
+  client_options.reconnect.max_delay = 100ms;
+  auto client_result = IpcClient::Create(client_options);
+  ASSERT_TRUE(client_result.has_value()) << client_result.error().message;
+  auto client = std::move(*client_result);
+  client->Start();
+  ASSERT_TRUE(WaitUntil([&] { return client->IsConnected(); }));
+
+  auto prefs = client->Call("host.set_video_preferences",
+                            {{"hardware_encoder", false}}, 2000ms);
+  ASSERT_TRUE(prefs.has_value()) << prefs.error().message;
+  auto enabled = client->Call("host.set_enabled", {{"enabled", true}}, 5000ms);
+  ASSERT_TRUE(enabled.has_value()) << enabled.error().message;
+  const std::string pairing_code =
+      enabled->at("pairing_code").get<std::string>();
+  ASSERT_EQ(pairing_code.size(), 6u);
+
+  CollectingSink sink;
+  neodesk::client::ControllerSessionOptions controller_options;
+  controller_options.server_url = server_url;
+  controller_options.pairing_code = pairing_code;
+  controller_options.participant_id = "controller-hwdec";
+  controller_options.display_name = "Hardware Decoder";
+  controller_options.hardware_decoder = true;
+  controller_options.video_sink = &sink;
+  auto controller = ControllerSession::Create(std::move(controller_options));
+  auto started = controller->Start();
+  ASSERT_TRUE(started.has_value()) << started.error().message;
+  ASSERT_TRUE(WaitUntil([&] {
+    return controller->Snapshot().value("session_state", "") == "connected";
+  }, 10000ms))
+      << controller->Snapshot().dump();
+  ASSERT_TRUE(sink.Wait(1, 10000ms))
+      << "no decoded frames from software-encoded stream; host status="
+      << client->Call("host.status", nlohmann::json::object(), 2000ms)
+             ->dump();
+  auto frame = sink.first();
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_EQ(frame->width(), 320);
+  EXPECT_EQ(frame->height(), 180);
+
+  controller->Stop();
+  controller.reset();
+  client->Stop();
+  service->Stop();
   std::filesystem::remove(socket_path);
 }
 

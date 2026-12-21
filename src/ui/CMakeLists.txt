@@ -17,4 +17,7 @@ if(APPLE)
   target_sources(neodesk_ui PRIVATE macos/slint_helper.mm)
   set_source_files_properties(macos/slint_helper.mm
     PROPERTIES COMPILE_OPTIONS "-fno-objc-arc")
+elseif(WIN32)
+  target_sources(neodesk_ui PRIVATE windows/slint_helper_win.cpp)
+  target_link_libraries(neodesk_ui PRIVATE dwmapi)
 endif()
