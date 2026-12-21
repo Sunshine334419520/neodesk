@@ -1211,24 +1211,29 @@ class DxgiScreenCapturer final : public ScreenCapturer {
         continue;
       }
 
-      // If only the pointer moved and cursor capture is disabled, there is no
-      // new desktop content to deliver.
+      // A fresh duplication session may hand out an unpopulated placeholder
+      // frame (LastPresentTime == 0, AccumulatedFrames == 0, all-zero pixels)
+      // before the first real desktop frame. Only frames with an actual
+      // desktop present are used as base images. Pointer-only updates are
+      // served from the cached clean NV12 frame.
+      const bool desktop_frame =
+          frame_info.AccumulatedFrames > 0 &&
+          frame_info.LastPresentTime.QuadPart != 0;
       const bool pointer_only =
-          frame_info.AccumulatedFrames == 0 &&
-          frame_info.LastPresentTime.QuadPart == 0 &&
-          frame_info.LastMouseUpdateTime.QuadPart != 0;
-      if (pointer_only && !config.capture_cursor) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.dropped_frames++;
-        continue;
-      }
-      if (pointer_only && config.capture_cursor && !last_clean_nv12.empty()) {
-        std::vector<std::uint8_t> updated = last_clean_nv12;
-        CompositeCursorOnNv12(updated, last_clean_w, last_clean_h,
-                              last_clean_w, last_clean_h, cursor,
-                              frame_info.PointerPosition, output_rect);
-        deliver_nv12(std::move(updated), last_clean_w, last_clean_h,
-                     frame_time, now_us);
+          !desktop_frame && frame_info.LastMouseUpdateTime.QuadPart != 0;
+      if (!desktop_frame) {
+        if (pointer_only && config.capture_cursor &&
+            !last_clean_nv12.empty()) {
+          std::vector<std::uint8_t> updated = last_clean_nv12;
+          CompositeCursorOnNv12(updated, last_clean_w, last_clean_h,
+                                last_clean_w, last_clean_h, cursor,
+                                frame_info.PointerPosition, output_rect);
+          deliver_nv12(std::move(updated), last_clean_w, last_clean_h,
+                       frame_time, now_us);
+        } else {
+          std::lock_guard<std::mutex> lock(mutex_);
+          stats_.dropped_frames++;
+        }
         continue;
       }
 
