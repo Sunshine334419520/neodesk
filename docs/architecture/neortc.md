@@ -49,13 +49,14 @@ pimpl 隔离 libwebrtc 头文件与宏；顶层目录 `src/neortc/`，可独立 
 | `rtc_enable_protobuf` | 默认 `true` | 当前保留；后续可评估关闭以减少构建量 |
 | `rtc_build_ssl` | 默认 `true` | 使用内置 BoringSSL，保持自包含 |
 | `rtc_include_builtin_audio_codecs` / `rtc_include_internal_audio_device` | 默认 `true` | v0 不做音频，但先保留默认值降低风险，首次跑通后再评估裁剪 |
+| `rtc_enable_win_wgc` | `false` | NeoDesk 使用 `platform/` 自带屏幕采集；WebRTC Windows Graphics Capture 未使用，且依赖较新 SDK 的 WinRT 接口 |
 | `rtc_rust` | `false` | 关闭上游 Rust 组件，避免 `libwebrtc.a` 依赖额外 rlib 输入，保持静态库自包含 |
 | `use_custom_libcxx` | `false` | 使用系统 libc++（`std::__1`），与 CMake 构建的 Neodesk 目标保持同一 std ABI |
 | `clang_use_unsafe_buffers_plugin` | `false` | 非 custom libc++ 时关闭 Chromium unsafe-buffers 插件，避免系统头文件触发 `-Werror` |
 | `is_component_build` | 不支持 | WebRTC standalone 不支持 component build；目标 `webrtc` 为完整静态库 `libwebrtc.a` |
 | Windows `is_clang` | 默认 `true` | 使用 WebRTC DEPS 提供的 Chromium clang-cl；`rtc_use_h264` 在 Windows 上不支持 MSVC |
 | Windows CRT | 动态 CRT（`/MD`，由补丁 0003 配置） | 与 NeoDesk 顶层 Release 构建及 Slint MSVC 预编译运行库（MSVCP140/VCRUNTIME140）保持一致，避免同一进程链接两套 CRT |
-| Windows SDK | 自动探测已安装版本 | 补丁 0001/0002 允许 `bootstrap_webrtc.py` 通过 `NEORT_WINDOWS_SDK_VERSION` 选择本机 SDK，并兼容未定义 `NTDDI_WIN11_BR` 的 Windows 11 SDK 10.0.26100 |
+| Windows SDK | 自动探测已安装版本 | 补丁 0001/0002 允许 `bootstrap_webrtc.py` 通过 `NEORT_WINDOWS_SDK_VERSION` 选择本机 SDK；0002 以 `NTDDI_WIN10_NI` 为基线，兼容 Windows SDK 10.0.22621 及更新版本 |
 
 注意事项：
 

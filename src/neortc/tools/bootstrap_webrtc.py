@@ -94,6 +94,10 @@ def gn_args() -> str:
         "rtc_rust = false",
         # Required so FFmpeg includes the H.264 decoder used by H264DecoderImpl.
         "ffmpeg_branding = \"Chrome\"",
+        # NeoDesk captures the screen in platform/; WebRTC's Windows Graphics
+        # Capture implementation is unused and requires WinRT interfaces newer
+        # than the installed SDK baseline.
+        "rtc_enable_win_wgc = false",
     ]
     return "\n".join(args) + "\n"
 
