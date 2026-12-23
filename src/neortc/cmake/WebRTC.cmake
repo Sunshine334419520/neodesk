@@ -41,6 +41,7 @@ file(GLOB NEORT_C_PATCH_FILES CONFIGURE_DEPENDS
 if(NEORT_C_AUTO_FETCH_WEBRTC)
   add_custom_command(
     OUTPUT "${NEORT_C_WEBRTC_STAMP}"
+    BYPRODUCTS "${NEORT_C_WEBRTC_ARTIFACT}"
     COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/bootstrap_webrtc.py"
             --cache-dir "${NEORT_C_WEBRTC_DIR}"
