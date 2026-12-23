@@ -134,10 +134,47 @@ TEST(InputEventTest, EncodeRejectsInvalidFields) {
   EXPECT_EQ(r3.error().code, ErrorCode::InvalidArgument);
 
   InputEvent unknown_type = BaseEvent(InputEventType::MouseMove);
-  unknown_type.type = static_cast<InputEventType>(7);
+  unknown_type.type = static_cast<InputEventType>(99);
   auto r4 = EncodeInputEvent(unknown_type);
   ASSERT_FALSE(r4.has_value());
   EXPECT_EQ(r4.error().code, ErrorCode::InvalidArgument);
+}
+
+TEST(InputEventTest, RelativeMouseEvents) {
+  InputEvent move = BaseEvent(InputEventType::MouseMoveRelative);
+  move.delta_x = -17;
+  move.delta_y = 42;
+  auto encoded = EncodeInputEvent(move);
+  ASSERT_TRUE(encoded.has_value());
+  ASSERT_EQ(encoded->size(), 24u);
+  auto decoded = DecodeInputEvent(*encoded);
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(decoded->type, InputEventType::MouseMoveRelative);
+  EXPECT_EQ(decoded->delta_x, -17);
+  EXPECT_EQ(decoded->delta_y, 42);
+
+  for (auto type : {InputEventType::MouseButtonDownRelative,
+                    InputEventType::MouseButtonUpRelative}) {
+    InputEvent button = BaseEvent(type);
+    button.button = MouseButton::Middle;
+    auto button_bytes = EncodeInputEvent(button);
+    ASSERT_TRUE(button_bytes.has_value());
+    ASSERT_EQ(button_bytes->size(), 20u);
+    auto button_decoded = DecodeInputEvent(*button_bytes);
+    ASSERT_TRUE(button_decoded.has_value());
+    EXPECT_EQ(button_decoded->type, type);
+    EXPECT_EQ(button_decoded->button, MouseButton::Middle);
+  }
+
+  InputEvent wheel = BaseEvent(InputEventType::MouseWheelRelative);
+  wheel.delta_x = 3;
+  wheel.delta_y = -4;
+  auto wheel_bytes = EncodeInputEvent(wheel);
+  ASSERT_TRUE(wheel_bytes.has_value());
+  auto wheel_decoded = DecodeInputEvent(*wheel_bytes);
+  ASSERT_TRUE(wheel_decoded.has_value());
+  EXPECT_EQ(wheel_decoded->delta_x, 3);
+  EXPECT_EQ(wheel_decoded->delta_y, -4);
 }
 
 TEST(InputEventTest, DecodeRejectsInvalidBytes) {

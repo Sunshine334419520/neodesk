@@ -1,10 +1,11 @@
 add_library(neodesk_hostd STATIC
   hostd_service.cpp
+  pairing_code.cpp
 )
 add_library(Neodesk::hostd ALIAS neodesk_hostd)
 target_include_directories(neodesk_hostd PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(neodesk_hostd
-  PUBLIC Neodesk::ipc Neodesk::core Neodesk::protocol Neodesk::platform Neodesk::observability NeoBase::neobase
+  PUBLIC Neodesk::ipc Neodesk::core Neodesk::config Neodesk::protocol Neodesk::platform Neodesk::observability NeoBase::neobase
 )
 target_compile_features(neodesk_hostd PUBLIC cxx_std_20)
 if(TARGET NeoRtc::neortc)

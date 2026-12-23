@@ -37,7 +37,8 @@ class ControlPlaneClient {
   Result<CreateSessionResult> CreateSession(
       const std::string& host_id, const std::string& host_name,
       const std::vector<std::string>& capabilities = {"view", "control"},
-      std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) const;
+      std::chrono::milliseconds timeout = std::chrono::milliseconds{5000},
+      const std::string& pairing_code = "") const;
 
   Result<JoinSessionResult> JoinSession(
       const std::string& pairing_code, const std::string& participant_id,

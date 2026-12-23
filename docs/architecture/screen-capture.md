@@ -17,7 +17,7 @@
 - 权限辅助：`HasScreenCapturePermission()` / `RequestScreenCapturePermission()`（macOS TCC Screen Recording）。
 - `ScreenCaptureConfig`：目标显示器（空 = 主屏）、最大宽高（默认 1920×1080，0 表示不限）、最大帧率（默认 30）、是否采集光标、像素格式（NV12 默认 / BGRA8）。
 - `ScreenCapturer`：
-  - `Start(config, on_frame, on_error)`：同步启动；校验配置 → 检查权限 → 解析显示器与输出尺寸（保持宽高比并取偶数）→ 启动流。
+  - `Start(config, on_frame, on_error, on_cursor)`：同步启动；校验配置 → 检查权限 → 解析显示器与输出尺寸（保持宽高比并取偶数）→ 启动流。`on_cursor` 可选，用于独立光标通道（`ScreenCursor`：可见性、位图左上角/显示器像素尺寸、shape id、宽高/hotspot、形状变化时携带 BGRA8 straight-alpha 位图）。
   - 帧回调在采集内部线程触发，不得阻塞；`Stop()` 不得从回调中调用。
   - `Stop()`：停止流、移除输出、排空回调队列；`Stats()`/`Config()` 在 Stop 后仍可查询。
   - `ScreenFrame`：格式、原生句柄、保活引用、宽高、两个 plane stride、帧序号、Host 单调时钟时间戳、display ID。
@@ -52,7 +52,7 @@
 
 - 设备与输出：按目标显示器所在 adapter 创建 D3D11 device；优先 `IDXGIOutput5::DuplicateOutput1`（请求 `B8G8R8A8_UNORM` / `R10G10B10A2_UNORM`），不可用时回退 `DuplicateOutput`。
 - GPU 转换：通过 `ID3D11VideoProcessor` 在 GPU/视频引擎上完成 BGRA/R10 → NV12 的缩放与色彩空间转换（BT.709 limited），再把 NV12 回读到 CPU 供编码器使用；视频处理器不可用或格式不支持时回退到 CPU 双线性缩放 + NV12 转换路径。
-- 鼠标光标：DDA 返回的独立指针形状在 NV12 帧上合成（支持 COLOR / MASKED_COLOR / MONOCHROME）；关闭 `capture_cursor` 且只有指针变化的帧直接跳过。
+- 鼠标光标：DDA 返回的独立指针形状既可合成到 NV12 帧（`capture_cursor=true`），也可通过 `on_cursor` 独立上报（`capture_cursor=false`，Host 使用该路径走 `control.cursor.*` 协议）；支持 COLOR / MASKED_COLOR / MONOCHROME 光栅化，形状变化才携带位图，位置/可见性变化仅发状态；关闭 `capture_cursor` 且只有指针变化的帧直接跳过、不触发编码。
 - 旋转：按 `DXGI_OUTPUT_DESC.Rotation` 处理 90/180/270 度旋转；输出尺寸按旋转后的桌面尺寸计算。
 - 错误恢复：`DXGI_ERROR_ACCESS_LOST` 时释放并重新创建 duplication，更新旋转状态；无法恢复时回调错误并停止。
 - 测试：`neodesk_platform_screen_capture_test` 在有交互桌面的 Windows 上验证采集；SSH/session 0 环境无桌面时跳过真实采集测试，仍验证参数校验、显示器枚举失败路径和权限查询。
@@ -61,6 +61,6 @@
 
 - 采集目标选择（指定显示器、单窗口、区域裁剪）与排除 host 自身窗口。
 - macOS 屏幕权限引导流程（主程序 UI 展示与请求授权、TCC 归属验证）。
-- 鼠标光标与桌面帧进一步解耦（独立指针协议，避免指针移动触发整帧编码）。
+- macOS 光标也改为独立指针通道（当前为视频内嵌 `embedded` 模式，Controller 隐藏本地指针）；Windows 光标位置更新按采集帧节奏检查，后续可改为即时 pointer-only 通知。
 - Linux（PipeWire + xdg-desktop-portal）实现。
 - 系统音频采集（v0 暂不做音频）。

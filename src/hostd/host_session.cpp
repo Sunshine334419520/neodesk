@@ -18,6 +18,7 @@
 #include "core/control_lease.h"
 #include "core/session_domain.h"
 #include "hostd/frame_scheduler.h"
+#include "hostd/pairing_code.h"
 #include "neortc/neortc.h"
 #include "observability/logging.h"
 #include "observability/neortc_logger.h"
@@ -209,6 +210,8 @@ struct HostSession::Impl {
     std::shared_ptr<FrameScheduler> scheduler;
     std::vector<neortc::Subscription> subscriptions;
     std::string state = "connecting";
+    bool control_open = false;
+    std::uint64_t cursor_shape_sent = 0;
   };
 
   explicit Impl(HostSessionOptions input_options)
@@ -250,6 +253,18 @@ struct HostSession::Impl {
   }
 
   ipc::Result<void> Start() {
+    auto generated_code = GeneratePairingCode();
+    if (!generated_code) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        running = false;
+        session_state = "error";
+        error = generated_code.error().message;
+        pairing_code.clear();
+      }
+      Notify();
+      return generated_code.error();
+    }
     {
       std::lock_guard<std::mutex> lock(mutex);
       if (running) {
@@ -257,8 +272,12 @@ struct HostSession::Impl {
       }
       running = true;
       session_state = "pairing";
+      signaling_state =
+          options.server_url.empty() ? "disabled" : "connecting";
       error.clear();
-      pairing_code.clear();
+      pairing_code = *generated_code;
+      session_id.clear();
+      host_token.clear();
       capture_state = "disabled";
       capture_error.clear();
       peers_.clear();
@@ -279,26 +298,65 @@ struct HostSession::Impl {
       last_input_permission_ =
           options.create_injector || platform::HasInputInjectionPermission();
     }
+    StartTimer();
+    observability::Info("hostd", "host.pairing_code_generated",
+                        "Pairing code generated locally",
+                        {{"pairing_code", *generated_code},
+                         {"host_id", options.host_id},
+                         {"signaling",
+                          options.server_url.empty() ? "disabled"
+                                                     : "connecting"}});
     Notify();
 
+    if (!options.server_url.empty()) {
+      // Signaling registration runs off the IPC/event path so a slow or
+      // unavailable signaling server never blocks host RPCs or the pairing
+      // code display.
+      signaling_thread_ = std::thread([this] { RunSignalingRegistration(); });
+    } else {
+      observability::Info("hostd", "host.session_started",
+                          "Hosting session started without signaling",
+                          {{"host_id", options.host_id}});
+    }
+    return {};
+  }
+
+  void RunSignalingRegistration() {
     auto control_result =
         signaling::ControlPlaneClient::FromServerUrl(options.server_url);
     if (!control_result) {
-      return FailStart(ToIpcError(control_result.error()));
+      SetSignalingStartError(ToIpcError(control_result.error()));
+      return;
+    }
+    std::string local_code;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!running) {
+        return;
+      }
+      local_code = pairing_code;
     }
     auto created = control_result->CreateSession(
-        options.host_id, options.host_name, {"view", "control"});
+        options.host_id, options.host_name, {"view", "control"},
+        std::chrono::milliseconds{2000}, local_code);
     if (!created) {
-      return FailStart(ToIpcError(created.error()));
+      SetSignalingStartError(ToIpcError(created.error()));
+      return;
     }
     {
       std::lock_guard<std::mutex> lock(mutex);
+      if (!running) {
+        return;
+      }
       control_plane =
           std::make_unique<signaling::ControlPlaneClient>(*control_result);
       session_id = created->session_id;
-      pairing_code = created->pairing_code;
+      if (!created->pairing_code.empty()) {
+        pairing_code = created->pairing_code;
+      }
       host_token = created->host_token;
       domain = std::make_unique<core::SessionDomain>(session_id, 30s);
+      signaling_state = "connecting";
     }
     observability::Info("hostd", "signaling.session_created",
                         "Pairing session created",
@@ -329,35 +387,48 @@ struct HostSession::Impl {
       HandleSignalingDisconnected();
     };
     auto channel_result = signaling::WebSocketSignalingChannel::Connect(
-        std::move(ws_options));
+        std::move(ws_options), std::chrono::milliseconds{2000});
     if (!channel_result) {
-      return FailStart(ToIpcError(channel_result.error()));
+      SetSignalingStartError(ToIpcError(channel_result.error()));
+      return;
     }
+    std::shared_ptr<signaling::WebSocketSignalingChannel> channel(
+        std::move(*channel_result));
+    bool keep = false;
     {
       std::lock_guard<std::mutex> lock(mutex);
-      signaling_channel = std::move(*channel_result);
+      if (running) {
+        signaling_channel = channel;
+        signaling_state = "connected";
+        error.clear();
+        keep = true;
+      }
     }
-    StartTimer();
+    if (!keep) {
+      channel->Close();
+      return;
+    }
     observability::Info("hostd", "host.session_started",
                         "Hosting session started",
-                        {{"session_id", session_id},
+                        {{"session_id", created->session_id},
                          {"host_id", options.host_id}});
     Notify();
-    return {};
   }
 
-  ipc::Result<void> FailStart(ipc::Error failure) {
+  void SetSignalingStartError(const ipc::Error& failure) {
     {
       std::lock_guard<std::mutex> lock(mutex);
-      running = false;
-      session_state = "error";
+      if (!running) {
+        return;
+      }
+      signaling_state = "error";
       error = failure.message;
-      pairing_code.clear();
-      session_id.clear();
-      domain.reset();
     }
+    observability::Warn("hostd", "signaling.start_failed",
+                        "Signaling registration failed",
+                        {{"error", failure.message},
+                         {"server_url", options.server_url}});
     Notify();
-    return failure;
   }
 
   void Stop() {
@@ -375,11 +446,14 @@ struct HostSession::Impl {
       peers.swap(peers_);
       injector = injector_;
       channel = std::move(signaling_channel);
+      control_plane.reset();
       domain.reset();
       controller_id.clear();
       session_state = "idle";
+      signaling_state = "disabled";
       pairing_code.clear();
       session_id.clear();
+      host_token.clear();
       capture_state = "disabled";
       capture_error.clear();
       input_state = "disabled";
@@ -400,6 +474,13 @@ struct HostSession::Impl {
     if (channel) {
       channel->Close();
       channel.reset();
+    }
+    if (signaling_thread_.joinable()) {
+      if (signaling_thread_.get_id() == std::this_thread::get_id()) {
+        signaling_thread_.detach();
+      } else {
+        signaling_thread_.join();
+      }
     }
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -677,6 +758,7 @@ struct HostSession::Impl {
         {"session_id", session_id},
         {"pairing_code", pairing_code},
         {"session_state", session_state},
+        {"signaling_state", signaling_state},
         {"controller_id", primary},
         {"participants", peers_.size()},
         {"pending_requester", ""},
@@ -766,6 +848,7 @@ struct HostSession::Impl {
       if (!running) {
         return;
       }
+      signaling_state = "error";
       error = signaling_error.message;
     }
     observability::Warn("hostd", "signaling.error", "Signaling error",
@@ -780,6 +863,7 @@ struct HostSession::Impl {
         return;
       }
       session_state = "disconnected";
+      signaling_state = "disconnected";
       error = "signaling connection closed";
     }
     observability::Warn("hostd", "signaling.disconnected",
@@ -878,9 +962,23 @@ struct HostSession::Impl {
     auto peer = std::make_shared<Peer>(controller);
     peer->runtime = std::shared_ptr<neortc::Runtime>(std::move(*runtime_result));
 
-    neortc::SessionConfig config;
-    config.profile = neortc::Profile::RemoteDesktop;
-    auto session_result = peer->runtime->CreateSession(config);
+    neortc::SessionConfig session_config;
+    session_config.profile = neortc::Profile::RemoteDesktop;
+    {
+      std::vector<neodesk::config::IceServer> configured_ice;
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        configured_ice = options.ice_servers;
+      }
+      for (const auto& server : configured_ice) {
+        neortc::IceServer ice;
+        ice.uri = server.uri;
+        ice.username = server.username;
+        ice.credential = server.credential;
+        session_config.ice.servers.push_back(std::move(ice));
+      }
+    }
+    auto session_result = peer->runtime->CreateSession(session_config);
     if (!session_result) {
       SetSessionError("failed to create RTC session: " +
                       session_result.error().message);
@@ -991,7 +1089,7 @@ struct HostSession::Impl {
                               "Control data channel open",
                               {{"participant_id", controller},
                                {"label", "control"}});
-          SendCurrentVideoConfigToPeer(controller);
+          HandleControlChannelOpen(controller);
         }));
     peer->subscriptions.push_back(peer->input_channel->OnOpen(
         [controller]() {
@@ -1211,6 +1309,14 @@ struct HostSession::Impl {
     capture_config.max_height = max_height;
     capture_config.max_fps = 30;
     capture_config.pixel_format = platform::ScreenFrameFormat::Nv12;
+#if defined(_WIN32)
+    // Windows reports the pointer independently through the cursor channel;
+    // keep the NV12 desktop image clean. macOS ScreenCaptureKit embeds the
+    // pointer in the video for now.
+    capture_config.capture_cursor = false;
+#else
+    capture_config.capture_cursor = true;
+#endif
     observability::Info("hostd", "capture.starting", "Starting screen capture",
                         {{"max_width", capture_config.max_width},
                          {"max_height", capture_config.max_height},
@@ -1230,6 +1336,9 @@ struct HostSession::Impl {
           observability::Error("hostd", "capture.error", "Screen capture error",
                                {{"error", err.message}});
           Notify();
+        },
+        [this](const platform::ScreenCursor& cursor) {
+          HandleCapturedCursor(cursor);
         });
     if (!started) {
       {
@@ -1539,6 +1648,31 @@ struct HostSession::Impl {
         if (!result) inject_error = result.error().message;
         break;
       }
+      case protocol::InputEventType::MouseMoveRelative: {
+        auto result = injector->InjectMouseMoveRelative(
+            event.delta_x, event.delta_y, event.modifiers, event.buttons);
+        injected = static_cast<bool>(result);
+        if (!result) inject_error = result.error().message;
+        break;
+      }
+      case protocol::InputEventType::MouseButtonDownRelative:
+      case protocol::InputEventType::MouseButtonUpRelative: {
+        auto result = injector->InjectMouseButtonRelative(
+            event.type == protocol::InputEventType::MouseButtonDownRelative,
+            static_cast<platform::MouseButton>(
+                static_cast<std::uint8_t>(event.button)),
+            event.modifiers, event.buttons);
+        injected = static_cast<bool>(result);
+        if (!result) inject_error = result.error().message;
+        break;
+      }
+      case protocol::InputEventType::MouseWheelRelative: {
+        auto result = injector->InjectMouseWheelRelative(
+            event.delta_x, event.delta_y, event.modifiers, event.buttons);
+        injected = static_cast<bool>(result);
+        if (!result) inject_error = result.error().message;
+        break;
+      }
       case protocol::InputEventType::KeyDown:
       case protocol::InputEventType::KeyUp: {
         auto result = injector->InjectKey(
@@ -1791,13 +1925,13 @@ struct HostSession::Impl {
     };
   }
 
-  void SendControlEnvelopeLocked(const std::string& peer_id,
+  bool SendControlEnvelopeLocked(const std::string& peer_id,
                                  const std::string& type,
                                  const nlohmann::json& payload) {
     auto it = peers_.find(peer_id);
     if (it == peers_.end() || !it->second ||
         !it->second->control_channel) {
-      return;
+      return false;
     }
     protocol::Envelope envelope;
     envelope.type = type;
@@ -1806,9 +1940,10 @@ struct HostSession::Impl {
     envelope.to = peer_id;
     envelope.payload = payload;
     const std::string encoded = protocol::EncodeEnvelope(envelope);
-    (void)it->second->control_channel->Send(std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(encoded.data()),
-        encoded.size()));
+    return static_cast<bool>(it->second->control_channel->Send(
+        std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(encoded.data()),
+            encoded.size())));
   }
 
   void SendVideoConfigToPeerLocked(const std::string& peer_id,
@@ -1826,6 +1961,95 @@ struct HostSession::Impl {
       return;
     }
     SendVideoConfigToPeerLocked(peer_id, video_mode_);
+  }
+
+  void HandleControlChannelOpen(const std::string& peer_id) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!running) {
+      return;
+    }
+    auto it = peers_.find(peer_id);
+    if (it == peers_.end() || !it->second) {
+      return;
+    }
+    it->second->control_open = true;
+    SendVideoConfigToPeerLocked(peer_id, video_mode_);
+
+    protocol::CursorModePayload mode;
+#if defined(_WIN32)
+    mode.mode = "separate";
+#else
+    mode.mode = "embedded";
+#endif
+    (void)SendControlEnvelopeLocked(
+        peer_id, std::string(protocol::kTypeCursorMode),
+        protocol::ToJson(mode));
+    if (has_cursor_shape_ &&
+        it->second->cursor_shape_sent != cursor_shape_id_) {
+      if (SendControlEnvelopeLocked(
+              peer_id, std::string(protocol::kTypeCursorShape),
+              cursor_shape_payload_)) {
+        it->second->cursor_shape_sent = cursor_shape_id_;
+      }
+    }
+    if (has_cursor_state_) {
+      (void)SendControlEnvelopeLocked(
+          peer_id, std::string(protocol::kTypeCursorState),
+          cursor_state_payload_);
+    }
+  }
+
+  void HandleCapturedCursor(const platform::ScreenCursor& cursor) {
+    nlohmann::json shape_payload;
+    const bool has_shape = !cursor.bgra.empty() && cursor.width > 0 &&
+                           cursor.height > 0 && cursor.shape_id != 0;
+    if (has_shape) {
+      protocol::CursorShapePayload payload;
+      payload.id = cursor.shape_id;
+      payload.width = cursor.width;
+      payload.height = cursor.height;
+      payload.hotspot_x = cursor.hotspot_x;
+      payload.hotspot_y = cursor.hotspot_y;
+      payload.bgra = cursor.bgra;
+      shape_payload = protocol::ToJson(payload);
+    }
+    protocol::CursorStatePayload state;
+    state.visible = cursor.visible;
+    state.x = cursor.x;
+    state.y = cursor.y;
+    state.display_width = cursor.display_width;
+    state.display_height = cursor.display_height;
+    state.shape_id = cursor.shape_id;
+    const nlohmann::json state_payload = protocol::ToJson(state);
+
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!running) {
+      return;
+    }
+    if (has_shape) {
+      cursor_shape_payload_ = shape_payload;
+      cursor_shape_id_ = cursor.shape_id;
+      has_cursor_shape_ = true;
+    }
+    cursor_state_payload_ = state_payload;
+    has_cursor_state_ = true;
+
+    for (auto& [peer_id, peer] : peers_) {
+      if (!peer || !peer->control_channel || !peer->control_open) {
+        continue;
+      }
+      if (has_cursor_shape_ &&
+          peer->cursor_shape_sent != cursor_shape_id_) {
+        if (SendControlEnvelopeLocked(
+                peer_id, std::string(protocol::kTypeCursorShape),
+                cursor_shape_payload_)) {
+          peer->cursor_shape_sent = cursor_shape_id_;
+        }
+      }
+      (void)SendControlEnvelopeLocked(
+          peer_id, std::string(protocol::kTypeCursorState),
+          state_payload);
+    }
   }
 
   void SendLeaseGrantLocked(const std::string& peer_id,
@@ -1866,6 +2090,7 @@ struct HostSession::Impl {
   std::string host_token;
   std::string controller_id;
   std::string session_state = "idle";
+  std::string signaling_state = "disabled";
   std::string error;
   std::string capture_state = "disabled";
   std::string capture_error;
@@ -1888,6 +2113,11 @@ struct HostSession::Impl {
   std::chrono::steady_clock::time_point last_capture_sample_time_{};
   std::uint64_t last_capture_sample_frames_ = 0;
   std::uint64_t last_frame_timestamp_us_ = 0;
+  bool has_cursor_shape_ = false;
+  std::uint64_t cursor_shape_id_ = 0;
+  nlohmann::json cursor_shape_payload_ = nlohmann::json::object();
+  bool has_cursor_state_ = false;
+  nlohmann::json cursor_state_payload_ = nlohmann::json::object();
   std::chrono::steady_clock::time_point lease_pending_since_{};
   std::chrono::steady_clock::time_point lease_granted_since_{};
 
@@ -1895,6 +2125,7 @@ struct HostSession::Impl {
   std::mutex timer_mutex;
   std::condition_variable timer_cv_;
   std::thread timer_thread_;
+  std::thread signaling_thread_;
 };
 
 std::unique_ptr<HostSession> HostSession::Create(HostSessionOptions options) {

@@ -14,6 +14,7 @@
 #if defined(_WIN32)
 #include "platform/windows/win_util.h"
 #endif
+#include "config/config.h"
 #include "ipc/endpoint_paths.h"
 #include "observability/logging.h"
 #include "ui/host_ui.h"
@@ -32,8 +33,8 @@ void PrintUsage() {
   std::fprintf(
       stderr,
       "Usage: neodesk [--socket PATH] [--token-file PATH] [--token TOKEN] "
-      "[--server-url ws://HOST:PORT] [--auto-pair CODE] [--open-settings] "
-      "[--smoke MS]\n");
+      "[--config PATH] [--server-url ws://HOST:PORT] [--auto-pair CODE] "
+      "[--open-settings] [--smoke MS]\n");
 }
 
 }  // namespace
@@ -51,6 +52,7 @@ int main(int argc, char** argv) {
   std::string socket_path = paths.socket_path;
   std::string token_path = paths.token_path;
   std::string token_override;
+  std::string config_path = neodesk::config::DefaultConfigPath();
   std::string server_url;
   std::string auto_pair_code;
   bool open_settings = false;
@@ -63,6 +65,8 @@ int main(int argc, char** argv) {
       token_path = argv[++i];
     } else if (std::strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
       token_override = argv[++i];
+    } else if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+      config_path = argv[++i];
     } else if (std::strcmp(argv[i], "--server-url") == 0 && i + 1 < argc) {
       server_url = argv[++i];
     } else if (std::strcmp(argv[i], "--auto-pair") == 0 && i + 1 < argc) {
@@ -96,6 +100,7 @@ int main(int argc, char** argv) {
   options.socket_path = socket_path;
   options.token = std::move(token);
   options.pid = CurrentProcessId();
+  options.config_path = config_path;
   options.default_server_url = server_url;
   options.auto_pair_code = auto_pair_code;
   options.open_settings = open_settings;

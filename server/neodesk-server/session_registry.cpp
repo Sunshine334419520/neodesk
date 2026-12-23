@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #if defined(_WIN32)
@@ -89,6 +90,19 @@ std::string NormalizeCode(std::string code) {
   return code;
 }
 
+bool IsValidPairingCode(const std::string& code) {
+  static constexpr const char* kAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  if (code.size() != 6) {
+    return false;
+  }
+  for (const char ch : code) {
+    if (std::string_view(kAlphabet).find(ch) == std::string_view::npos) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 SessionRegistry::SessionRegistry(std::chrono::milliseconds session_ttl)
@@ -109,9 +123,15 @@ void SessionRegistry::PruneExpiredLocked(
 
 Result<SessionCreated> SessionRegistry::CreateSession(
     const std::string& host_id, const std::string& host_name,
-    const std::vector<std::string>& capabilities) {
+    const std::vector<std::string>& capabilities,
+    const std::string& pairing_code) {
   if (host_id.empty()) {
     return Error{ErrorCode::InvalidArgument, "host_id must not be empty"};
+  }
+  std::string requested_code = NormalizeCode(pairing_code);
+  if (!requested_code.empty() && !IsValidPairingCode(requested_code)) {
+    return Error{ErrorCode::InvalidArgument,
+                 "pairing_code must be 6 characters from the supported alphabet"};
   }
   std::lock_guard<std::mutex> lock(mutex_);
   const auto now = std::chrono::steady_clock::now();
@@ -122,10 +142,18 @@ Result<SessionCreated> SessionRegistry::CreateSession(
   record.host_name = host_name.empty() ? host_id : host_name;
   record.host_capabilities = capabilities;
   record.host_token = RandomHex(32);
-  do {
-    record.pairing_code = GeneratePairingCode();
-  } while (pairing_code_to_session_.find(record.pairing_code) !=
-           pairing_code_to_session_.end());
+  if (!requested_code.empty()) {
+    if (pairing_code_to_session_.find(requested_code) !=
+        pairing_code_to_session_.end()) {
+      return Error{ErrorCode::Conflict, "pairing code already in use"};
+    }
+    record.pairing_code = std::move(requested_code);
+  } else {
+    do {
+      record.pairing_code = GeneratePairingCode();
+    } while (pairing_code_to_session_.find(record.pairing_code) !=
+             pairing_code_to_session_.end());
+  }
   record.expires_at = now + session_ttl_;
 
   SessionCreated created;

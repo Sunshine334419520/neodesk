@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -55,16 +56,23 @@ protocol::InputEvent ToProtocolEvent(const ControllerInputEvent& event) {
   protocol::InputEvent out;
   switch (event.type) {
     case ControllerInputEvent::Type::MouseMove:
-      out.type = protocol::InputEventType::MouseMove;
+      out.type = event.relative ? protocol::InputEventType::MouseMoveRelative
+                                : protocol::InputEventType::MouseMove;
       break;
     case ControllerInputEvent::Type::MouseButtonDown:
-      out.type = protocol::InputEventType::MouseButtonDown;
+      out.type = event.relative
+                     ? protocol::InputEventType::MouseButtonDownRelative
+                     : protocol::InputEventType::MouseButtonDown;
       break;
     case ControllerInputEvent::Type::MouseButtonUp:
-      out.type = protocol::InputEventType::MouseButtonUp;
+      out.type = event.relative
+                     ? protocol::InputEventType::MouseButtonUpRelative
+                     : protocol::InputEventType::MouseButtonUp;
       break;
     case ControllerInputEvent::Type::MouseWheel:
-      out.type = protocol::InputEventType::MouseWheel;
+      out.type = event.relative
+                     ? protocol::InputEventType::MouseWheelRelative
+                     : protocol::InputEventType::MouseWheel;
       break;
     case ControllerInputEvent::Type::KeyDown:
       out.type = protocol::InputEventType::KeyDown;
@@ -80,6 +88,13 @@ protocol::InputEvent ToProtocolEvent(const ControllerInputEvent& event) {
   out.button = static_cast<protocol::MouseButton>(event.button);
   out.wheel_delta_x = event.wheel_delta_x;
   out.wheel_delta_y = event.wheel_delta_y;
+  out.delta_x = event.relative ? event.delta_x : 0;
+  out.delta_y = event.relative ? event.delta_y : 0;
+  if (event.relative &&
+      event.type == ControllerInputEvent::Type::MouseWheel) {
+    out.delta_x = event.wheel_delta_x;
+    out.delta_y = event.wheel_delta_y;
+  }
   out.key_code = event.hid_usage;
   out.text_codepoint = event.text_codepoint;
   return out;
@@ -118,6 +133,7 @@ struct ControllerSession::Impl {
       session_state = "connecting";
       control_state = "idle";
       video_mode = "auto";
+      cursor_mode = RemoteCursorState::Mode::Unknown;
       error.clear();
     }
     metrics_->ResetAll();
@@ -143,6 +159,13 @@ struct ControllerSession::Impl {
     std::shared_ptr<neortc::Runtime> runtime(std::move(*runtime_result));
     neortc::SessionConfig session_config;
     session_config.profile = neortc::Profile::RemoteDesktop;
+    for (const auto& server : options.ice_servers) {
+      neortc::IceServer ice;
+      ice.uri = server.uri;
+      ice.username = server.username;
+      ice.credential = server.credential;
+      session_config.ice.servers.push_back(std::move(ice));
+    }
     auto session_result = runtime->CreateSession(session_config);
     if (!session_result) {
       return Fail(signaling::Error{
@@ -334,6 +357,7 @@ struct ControllerSession::Impl {
       control_ready = false;
       control_state = "idle";
       session_state = "idle";
+      cursor_mode = RemoteCursorState::Mode::Unknown;
       signaling_connected = false;
     }
     observability::Info("client", "controller.session_stopped",
@@ -653,6 +677,8 @@ struct ControllerSession::Impl {
       return;
     }
     bool notify = false;
+    std::optional<RemoteCursorState> cursor_state_event;
+    std::optional<RemoteCursorShape> cursor_shape_event;
     {
       std::lock_guard<std::mutex> lock(mutex);
       if (!decoded->session.empty() && decoded->session != session_id) {
@@ -704,7 +730,51 @@ struct ControllerSession::Impl {
                             "Video resolution mode updated",
                             {{"mode", video_mode}});
         notify = true;
+      } else if (decoded->type == protocol::kTypeCursorMode) {
+        auto payload = protocol::ParseCursorModePayload(decoded->payload);
+        if (!payload) {
+          return;
+        }
+        cursor_mode = payload->mode == "separate"
+                          ? RemoteCursorState::Mode::Separate
+                          : RemoteCursorState::Mode::Embedded;
+        RemoteCursorState state;
+        state.mode = cursor_mode;
+        cursor_state_event = state;
+      } else if (decoded->type == protocol::kTypeCursorShape) {
+        auto payload = protocol::ParseCursorShapePayload(decoded->payload);
+        if (!payload) {
+          return;
+        }
+        RemoteCursorShape shape;
+        shape.id = payload->id;
+        shape.width = payload->width;
+        shape.height = payload->height;
+        shape.hotspot_x = payload->hotspot_x;
+        shape.hotspot_y = payload->hotspot_y;
+        shape.bgra = std::move(payload->bgra);
+        cursor_shape_event = std::move(shape);
+      } else if (decoded->type == protocol::kTypeCursorState) {
+        auto payload = protocol::ParseCursorStatePayload(decoded->payload);
+        if (!payload) {
+          return;
+        }
+        RemoteCursorState state;
+        state.mode = cursor_mode;
+        state.visible = payload->visible;
+        state.x = payload->x;
+        state.y = payload->y;
+        state.display_width = payload->display_width;
+        state.display_height = payload->display_height;
+        state.shape_id = payload->shape_id;
+        cursor_state_event = state;
       }
+    }
+    if (cursor_shape_event && options.on_cursor_shape) {
+      options.on_cursor_shape(*cursor_shape_event);
+    }
+    if (cursor_state_event && options.on_cursor_state) {
+      options.on_cursor_state(*cursor_state_event);
     }
     if (notify) {
       Notify();
@@ -848,6 +918,7 @@ struct ControllerSession::Impl {
   std::string session_state = "idle";
   std::string control_state = "idle";
   std::string video_mode = "auto";
+  RemoteCursorState::Mode cursor_mode = RemoteCursorState::Mode::Unknown;
   std::string error;
   observability::NeoRtcLoggerAdapter rtc_logger_;
   std::shared_ptr<observability::MetricsRegistry> metrics_ =

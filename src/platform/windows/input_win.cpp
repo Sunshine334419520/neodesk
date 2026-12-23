@@ -235,6 +235,67 @@ class WinInputInjector final : public InputInjector {
     return SendInputs(inputs.data(), static_cast<UINT>(inputs.size()));
   }
 
+  InputResult<void> InjectMouseMoveRelative(std::int32_t delta_x,
+                                            std::int32_t delta_y,
+                                            std::uint8_t, std::uint8_t) override {
+    if (delta_x == 0 && delta_y == 0) {
+      return {};
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = delta_x;
+    input.mi.dy = delta_y;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    return SendInputs(&input, 1);
+  }
+
+  InputResult<void> InjectMouseButtonRelative(bool down, MouseButton button,
+                                              std::uint8_t, std::uint8_t) override {
+    if (!ValidButton(button)) {
+      return MakeError(InputErrorCode::InvalidArgument,
+                       "invalid mouse button");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    INPUT input = MouseButtonInput(down, button);
+    const auto result = SendInputs(&input, 1);
+    if (result) {
+      const std::uint8_t bit =
+          static_cast<std::uint8_t>(1u << (static_cast<std::uint8_t>(button) - 1));
+      if (down) {
+        pressed_buttons_ |= bit;
+      } else {
+        pressed_buttons_ &= static_cast<std::uint8_t>(~bit);
+      }
+    }
+    return result;
+  }
+
+  InputResult<void> InjectMouseWheelRelative(std::int32_t delta_x,
+                                             std::int32_t delta_y,
+                                             std::uint8_t, std::uint8_t) override {
+    std::vector<INPUT> inputs;
+    if (delta_y != 0) {
+      INPUT input{};
+      input.type = INPUT_MOUSE;
+      input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+      input.mi.mouseData = static_cast<DWORD>(delta_y * WHEEL_DELTA);
+      inputs.push_back(input);
+    }
+    if (delta_x != 0) {
+      INPUT input{};
+      input.type = INPUT_MOUSE;
+      input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+      input.mi.mouseData = static_cast<DWORD>(delta_x * WHEEL_DELTA);
+      inputs.push_back(input);
+    }
+    if (inputs.empty()) {
+      return {};
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return SendInputs(inputs.data(), static_cast<UINT>(inputs.size()));
+  }
+
   InputResult<void> InjectKey(bool down, std::uint32_t hid_usage,
                               std::uint32_t text_codepoint,
                               std::uint8_t) override {
@@ -469,6 +530,7 @@ class WinInputCapture final : public InputCapture {
   }
 
   void Stop() override {
+    SetRelativeMode(false);
     RemoveSubclass();
     started_ = false;
     enabled_.store(false);
@@ -481,6 +543,28 @@ class WinInputCapture final : public InputCapture {
   void SetEnabled(bool enabled) override { enabled_.store(enabled); }
 
   bool IsEnabled() const override { return enabled_.load(); }
+
+  void SetRelativeMode(bool enabled) override {
+    relative_mode_.store(enabled);
+    if (!enabled) {
+      ClipCursor(nullptr);
+      return;
+    }
+    if (target_ && IsWindow(target_)) {
+      RECT client{};
+      if (GetClientRect(target_, &client)) {
+        POINT top_left{client.left, client.top};
+        POINT bottom_right{client.right, client.bottom};
+        ClientToScreen(target_, &top_left);
+        ClientToScreen(target_, &bottom_right);
+        RECT screen{top_left.x, top_left.y, bottom_right.x, bottom_right.y};
+        ClipCursor(&screen);
+        POINT center{(top_left.x + bottom_right.x) / 2,
+                     (top_left.y + bottom_right.y) / 2};
+        SetCursorPos(center.x, center.y);
+      }
+    }
+  }
 
   void SetTargetWindow(void* native_window_view) override {
     HWND hwnd = reinterpret_cast<HWND>(native_window_view);
@@ -563,7 +647,24 @@ class WinInputCapture final : public InputCapture {
       case WM_MOUSEMOVE: {
         CapturedInputEvent event;
         event.type = CapturedInputEvent::Type::MouseMove;
-        fill_position(event, POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+        POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        fill_position(event, point);
+        if (relative_mode_.load()) {
+          const int center_x = static_cast<int>(width) / 2;
+          const int center_y = static_cast<int>(height) / 2;
+          const int dx = point.x - center_x;
+          const int dy = point.y - center_y;
+          if (dx == 0 && dy == 0) {
+            break;
+          }
+          event.delta_x = static_cast<double>(dx);
+          event.delta_y = static_cast<double>(dy);
+          event.window_x = center_x;
+          event.window_y = center_y;
+          POINT center_screen{center_x, center_y};
+          ClientToScreen(hwnd, &center_screen);
+          SetCursorPos(center_screen.x, center_screen.y);
+        }
         callback(event);
         break;
       }
@@ -666,6 +767,7 @@ class WinInputCapture final : public InputCapture {
   std::mutex callback_mutex_;
   Callback callback_;
   std::atomic<bool> enabled_{false};
+  std::atomic<bool> relative_mode_{false};
   bool started_ = false;
   bool subclassed_ = false;
   HWND target_ = nullptr;

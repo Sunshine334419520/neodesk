@@ -65,6 +65,41 @@ class InputInjector {
                                        std::uint16_t normalized_y,
                                        std::uint8_t modifiers,
                                        std::uint8_t buttons) = 0;
+  // Relative mouse mode (used by games / pointer-locked sessions). Deltas use
+  // screen coordinates: positive x right, positive y down.
+  virtual InputResult<void> InjectMouseMoveRelative(std::int32_t delta_x,
+                                                    std::int32_t delta_y,
+                                                    std::uint8_t modifiers,
+                                                    std::uint8_t buttons) {
+    (void)delta_x;
+    (void)delta_y;
+    (void)modifiers;
+    (void)buttons;
+    return InputError{InputErrorCode::Unsupported,
+                      "relative mouse injection is not supported"};
+  }
+  virtual InputResult<void> InjectMouseButtonRelative(bool down,
+                                                      MouseButton button,
+                                                      std::uint8_t modifiers,
+                                                      std::uint8_t buttons) {
+    (void)down;
+    (void)button;
+    (void)modifiers;
+    (void)buttons;
+    return InputError{InputErrorCode::Unsupported,
+                      "relative mouse injection is not supported"};
+  }
+  virtual InputResult<void> InjectMouseWheelRelative(std::int32_t delta_x,
+                                                     std::int32_t delta_y,
+                                                     std::uint8_t modifiers,
+                                                     std::uint8_t buttons) {
+    (void)delta_x;
+    (void)delta_y;
+    (void)modifiers;
+    (void)buttons;
+    return InputError{InputErrorCode::Unsupported,
+                      "relative mouse injection is not supported"};
+  }
   virtual InputResult<void> InjectKey(bool down, std::uint32_t hid_usage,
                                 std::uint32_t text_codepoint,
                                 std::uint8_t modifiers) = 0;
@@ -93,6 +128,10 @@ struct CapturedInputEvent {
   double window_y = 0.0;
   double window_width = 0.0;
   double window_height = 0.0;
+  // Relative movement delta for MouseMove events (positive x right, positive
+  // y down). Only used in relative mouse mode.
+  double delta_x = 0.0;
+  double delta_y = 0.0;
   MouseButton button = MouseButton::Left;
   std::int32_t wheel_delta_x = 0;
   std::int32_t wheel_delta_y = 0;
@@ -117,6 +156,9 @@ class InputCapture {
   // (NSView* on macOS, HWND on Windows). Pass nullptr to capture from the key
   // window.
   virtual void SetTargetWindow(void* native_window_view) = 0;
+  // Enables/disables pointer-locked relative mouse mode. Platforms should
+  // disassociate/confine the local pointer while active.
+  virtual void SetRelativeMode(bool enabled) { (void)enabled; }
 };
 
 InputResult<std::unique_ptr<InputCapture>> CreateInputCapture();

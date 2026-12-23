@@ -244,7 +244,10 @@ void SignalingServer::HandleHttp(net::TcpSocket& socket, std::string head) {
     if (capabilities.empty()) {
       capabilities = {"view", "control"};
     }
-    auto created = registry_.CreateSession(host_id, host_name, capabilities);
+    const std::string requested_code = body.value("pairing_code", "");
+    auto created =
+        registry_.CreateSession(host_id, host_name, capabilities,
+                                requested_code);
     if (!created) {
       SendErrorJson(socket, created.error());
       return;

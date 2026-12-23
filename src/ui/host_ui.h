@@ -19,6 +19,10 @@ class HostUi {
     std::string token;
     std::uint64_t pid = 0;
     std::chrono::milliseconds request_timeout{3000};
+    // Empty -> platform default (config::DefaultConfigPath()).
+    std::string config_path;
+    // Debug/automation override for the signaling URL; not persisted unless
+    // the user saves settings.
     std::string default_server_url;
     // Test/automation hook: connect to a host with this code.
     std::string auto_pair_code;

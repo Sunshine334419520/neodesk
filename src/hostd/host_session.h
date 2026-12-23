@@ -3,9 +3,11 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "config/config.h"
 #include "ipc/error.h"
 #include "platform/input.h"
 #include "platform/screen_capture.h"
@@ -19,6 +21,8 @@ struct HostSessionOptions {
   std::string host_name = "NeoDesk Host";
   // Prefer Media Foundation/VideoToolbox H.264 encoding for new peers.
   bool hardware_encoder = true;
+  // STUN/TURN servers from the persisted network configuration.
+  std::vector<config::IceServer> ice_servers;
   std::function<platform::ScreenCaptureResult<
       std::unique_ptr<platform::ScreenCapturer>>()>
       create_capturer;

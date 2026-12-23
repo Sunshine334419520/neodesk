@@ -98,13 +98,14 @@ Client (UI)                                Server (hostd)
 | 方法 | 参数 | 返回 | 说明 |
 |---|---|---|---|
 | `host.status` | `{}` | 状态快照 | 查询当前 host 状态 |
-| `host.set_enabled` | `{ "enabled": bool }` | 状态快照 | 开启/关闭被控；关闭时清理当前会话与租约 |
+| `host.set_enabled` | `{ "enabled": bool }` | 状态快照 | 开启/关闭被控；开启时立即本地生成配对码并返回，信令注册在后台进行，不阻塞 RPC；关闭时清理当前会话与租约 |
 | `host.debug_incoming_request` | `{ "requester"?: string }`（默认 `controller-1`） | 状态快照 | **调试用**：模拟入站会话并进入 `pending`；需先开启被控且当前无 pending/granted 会话 |
 | `host.session.approve` | `{}` | 状态快照 | 批准待处理控制请求，租约进入 `granted` |
 | `host.session.deny` | `{}` | 状态快照 | 拒绝待处理请求并清理会话 |
 | `host.session.revoke` | `{}` | 状态快照 | 撤销已授予的控制权，会话保留、租约回到 `idle` |
 | `host.request_permission` | `{ "kind": "screen_capture" \| "input" }` | 状态快照 | 触发系统权限请求（macOS Screen Recording / Accessibility），并在可用时刷新采集/注入状态 |
 | `host.set_video_preferences` | `{ "hardware_encoder": bool }` | 状态快照 | 设置 Host 新连接是否优先使用硬件 H.264 编码（不可用时自动回退软件）；当前连接保持原设置 |
+| `host.set_network_config` | `{ "mode"?, "lan_discovery"?, "signaling_url", "stun_servers", "turn_servers" }`（同配置文件 `network` 对象） | 状态快照 | 校验并应用设备级网络配置；Host 正在托管时会用新信令/ICE 配置重建会话（持久化由 UI 写入本地配置文件） |
 | `host.diagnostics.set_enabled` / `host.diagnostics.snapshot` | 见实现 | 诊断快照 | 开关/获取详细诊断指标 |
 
 状态快照（`host.status`/各方法的 `result` 以及事件参数）：
@@ -121,6 +122,7 @@ Client (UI)                                Server (hostd)
   "can_send_input": true,
   "pairing_code": "ABC123",
   "session_state": "connected",
+  "signaling_state": "connected",
   "controller_id": "controller-123",
   "input_state": "ready",
   "error": "",
@@ -144,15 +146,16 @@ Client (UI)                                Server (hostd)
 - `lease_state`：`idle` / `pending` / `granted`；`can_send_input` 由 `core::SessionDomain::CanSendInput` 权威裁决。
 - 无会话时 `session_id`、`pending_requester` 为空字符串，租约字段为 `idle`/空。
 - `capture.state`：`disabled` / `running` / `permission_denied` / `failed`。本地调试模式下开启被控即启动采集；真实 Host 模式（`neodesk-hostd --server-url ws://...`）在 Controller 加入并建立 WebRTC 会话后启动采集，经 `FrameScheduler` 最新帧合并送入 NeoRtc 视频编码；关闭被控、Controller 断开或 hostd 停止时停止。
-- `pairing_code` / `session_state`：真实 Host 模式下的配对码与会话状态（`idle` / `pairing` / `connecting` / `connected` / `disconnected` / `error`）；`controller_id` 为当前 Controller participant ID；`input_state` 为 `disabled` / `ready` / `permission_denied` / `unavailable`；`error` 为最近错误信息。
-- 真实 Host 模式下 `host.debug_incoming_request` 返回 `invalid_state`，`host.set_enabled true` 会通过控制面 HTTP API 创建配对会话并连接信令 WebSocket；`host.set_enabled false` 关闭会话与采集。
-- 本地调试模式（未传 `--server-url`）保留原有 `host.debug_incoming_request` 假会话流程供离线演示/测试。
+- `pairing_code` / `session_state`：Host 的配对码与会话状态（`idle` / `pairing` / `connecting` / `connected` / `disconnected` / `error`）；配对码在开启被控时由 Host 本地 CSPRNG 生成，独立于信令是否配置或可达；`controller_id` 为当前 Controller participant ID；`input_state` 为 `disabled` / `ready` / `permission_denied` / `unavailable`；`error` 为最近错误信息。
+- `signaling_state`：`disabled`（未配置信令）/ `connecting` / `connected` / `error` / `disconnected`。信令注册与 WebSocket 建连在后台线程执行，失败只更新 `signaling_state`/`error`，不清除配对码、不阻塞 `host.set_enabled`。
+- 正常 Host 模式下 `host.debug_incoming_request` 返回 `invalid_state`；`host.debug_incoming_request` 假会话流程仅在 `HostdService::Options::debug_local_mode = true`（测试/开发显式开关）时启用，与是否配置信令无关。
 
 事件（hostd → UI）：
 
 - `host.state_changed`：参数为完整状态快照；连接建立时 hostd 主动推送一次，之后每次状态变更（开关被控、入站请求、批准、拒绝、撤销）广播。
 - 预留后续事件：`host.session_state`、`host.control_activity`、`host.approval_requested`、`host.error`。
 - `video.hardware_encoder`：设置界面 “Hardware encoding” 开关；Controller 侧 “Hardware decoding” 是 `neodesk` 本地会话选项（作用于新连接）。
+- 设备级网络配置由 UI 写入本地 `config.json`（见 `docs/architecture/config.md`），并通过 `host.set_network_config` 推送给 hostd 立即生效；hostd 启动时也会自行读取配置文件，`--server-url` 可临时覆盖信令地址。
 - 预留后续方法：`host.config.get`、`host.config.set`、`host.shutdown`。
 - 所有 payload 遵循“未知字段忽略、缺失必填字段报错”的校验规则（与 `protocol` 一致）。
 

@@ -65,3 +65,11 @@ void NeoSlintFocusWindow(slint::Window* window) {
   }
   SetForegroundWindow(hwnd);
 }
+
+bool NeoSlintWindowIsActive(slint::Window* window) {
+  if (!window) {
+    return false;
+  }
+  HWND hwnd = window->win32_hwnd();
+  return hwnd && GetForegroundWindow() == hwnd;
+}

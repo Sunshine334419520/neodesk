@@ -89,6 +89,13 @@ std::size_t EncodedSize(InputEventType type) {
     case InputEventType::KeyDown:
     case InputEventType::KeyUp:
       return 24;
+    case InputEventType::MouseMoveRelative:
+      return 24;
+    case InputEventType::MouseButtonDownRelative:
+    case InputEventType::MouseButtonUpRelative:
+      return 20;
+    case InputEventType::MouseWheelRelative:
+      return 24;
   }
   return 0;
 }
@@ -109,6 +116,8 @@ Result<std::vector<std::uint8_t>> EncodeInputEvent(const InputEvent& event) {
   switch (event.type) {
     case InputEventType::MouseButtonDown:
     case InputEventType::MouseButtonUp:
+    case InputEventType::MouseButtonDownRelative:
+    case InputEventType::MouseButtonUpRelative:
       if (!ValidButton(event.button)) {
         return InvalidArgument("invalid mouse button");
       }
@@ -151,6 +160,21 @@ Result<std::vector<std::uint8_t>> EncodeInputEvent(const InputEvent& event) {
     case InputEventType::KeyUp:
       WriteU32(out, event.key_code);
       WriteU32(out, event.text_codepoint);
+      break;
+    case InputEventType::MouseMoveRelative:
+      WriteI32(out, event.delta_x);
+      WriteI32(out, event.delta_y);
+      break;
+    case InputEventType::MouseButtonDownRelative:
+    case InputEventType::MouseButtonUpRelative:
+      WriteU8(out, static_cast<std::uint8_t>(event.button));
+      WriteU8(out, 0);
+      WriteU8(out, 0);
+      WriteU8(out, 0);
+      break;
+    case InputEventType::MouseWheelRelative:
+      WriteI32(out, event.delta_x);
+      WriteI32(out, event.delta_y);
       break;
   }
   return out;
@@ -217,6 +241,25 @@ Result<InputEvent> DecodeInputEvent(std::span<const std::uint8_t> bytes) {
     case InputEventType::KeyUp:
       event.key_code = ReadU32(bytes, 16);
       event.text_codepoint = ReadU32(bytes, 20);
+      break;
+    case InputEventType::MouseMoveRelative:
+      event.delta_x = ReadI32(bytes, 16);
+      event.delta_y = ReadI32(bytes, 20);
+      break;
+    case InputEventType::MouseButtonDownRelative:
+    case InputEventType::MouseButtonUpRelative: {
+      event.button = static_cast<MouseButton>(bytes[16]);
+      if (!ValidButton(event.button)) {
+        return InvalidMessage("invalid mouse button");
+      }
+      if (bytes[17] != 0 || bytes[18] != 0 || bytes[19] != 0) {
+        return InvalidMessage("non-zero reserved bytes");
+      }
+      break;
+    }
+    case InputEventType::MouseWheelRelative:
+      event.delta_x = ReadI32(bytes, 16);
+      event.delta_y = ReadI32(bytes, 20);
       break;
   }
   return event;

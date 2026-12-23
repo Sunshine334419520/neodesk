@@ -157,6 +157,7 @@ neodesk/
 | `NeoRtc::neortc` | `src/neortc/` | neobase + libwebrtc | 通用 RTC SDK：Session/Track/DataChannel/信令抽象 |
 | `Neodesk::protocol` | `src/protocol/` | neobase | 信令 JSON、DataChannel 消息、能力位/租约消息定义；纯数据 |
 | `Neodesk::core` | `src/core/` | neobase, protocol | 领域模型与状态机；不碰 I/O、线程、OS、UI |
+| `Neodesk::config` | `src/config/` | neobase | 设备级本地配置（信令、STUN/TURN）模型、校验与原子持久化 |
 | `Neodesk::platform` | `src/platform/` | neobase, OS SDK | 平台能力接口 + 三平台实现；不依赖上层 |
 | `Neodesk::signaling` | `src/signaling/` | neobase, protocol, neortc | 实现 Neodesk 信令协议，适配 `neortc::SignalingTransport` |
 | `Neodesk::client` | `src/client/` | neobase, protocol, core, platform, neortc, signaling | 出站会话逻辑 |

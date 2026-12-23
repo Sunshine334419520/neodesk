@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "config/config.h"
 #include "core/session_domain.h"
 #include "hostd/host_session.h"
 #include "ipc/error.h"
@@ -33,9 +34,14 @@ class HostdService {
     std::string token;
     std::string server_name = "hostd";
     std::chrono::milliseconds handshake_timeout{5000};
-    // Real host mode when non-empty (e.g. "ws://127.0.0.1:8080").
-    // Empty keeps the local legacy/debug flow.
+    // Optional signaling server (e.g. "ws://127.0.0.1:8080"). The Host
+    // always generates its pairing code locally; signaling registration runs
+    // in the background and a missing URL only disables the relay path.
     std::string server_url;
+    std::vector<config::IceServer> ice_servers;
+    // Explicit test/development switch for the legacy fake incoming session
+    // over IPC; never tied to whether signaling is configured.
+    bool debug_local_mode = false;
     std::string host_id = "host";
     std::string host_name = "NeoDesk Host";
     // Overridable for tests; defaults to platform implementations.
@@ -80,6 +86,7 @@ class HostdService {
   ipc::JsonResult HandleDiagnosticsSetEnabled(const nlohmann::json& params);
   ipc::JsonResult HandleDiagnosticsSnapshot(const nlohmann::json& params);
   ipc::JsonResult HandleSetVideoPreferences(const nlohmann::json& params);
+  ipc::JsonResult HandleSetNetworkConfig(const nlohmann::json& params);
   void OnHostSessionChanged();
 
   Options options_;
@@ -87,6 +94,7 @@ class HostdService {
   std::mutex mutex_;
   bool enabled_ = false;
   bool hardware_encoder_ = true;
+  std::vector<config::IceServer> ice_servers_;
   std::unique_ptr<core::SessionDomain> session_;
   std::uint64_t next_session_number_ = 1;
   std::unique_ptr<platform::ScreenCapturer> capturer_;

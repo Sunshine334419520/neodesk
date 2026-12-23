@@ -303,7 +303,8 @@ class MacScreenCapturer final : public ScreenCapturer {
 
   ScreenCaptureResult<void> Start(const ScreenCaptureConfig& config,
                                   ScreenFrameCallback on_frame,
-                                  ScreenCaptureErrorCallback on_error) override {
+                                  ScreenCaptureErrorCallback on_error,
+                                  ScreenCursorCallback) override {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (running_.load()) {
       return MakeError(ScreenCaptureErrorCode::InvalidState,

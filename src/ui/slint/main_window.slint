@@ -1,4 +1,5 @@
 import { ActionButton, Badge, FloatingButton, StatusOrb, TextField, ToggleSwitch } from "components.slint";
+import { ScrollView } from "std-widgets.slint";
 
 
 component DiagnosticRow inherits Rectangle {
@@ -58,8 +59,7 @@ export component MainWindow inherits Window {
     in-out property <string> peer_summary: "Waiting for connections";
     in-out property <string> permission_warning: "";
 
-    // Connect form state
-    in-out property <string> server_url: "ws://127.0.0.1:8080";
+    // Connect form state (signaling/ICE settings live in Settings -> Network)
     in-out property <string> join_code: "";
     in-out property <string> connect_error: "";
     in-out property <bool> session_open: false;
@@ -223,7 +223,7 @@ export component MainWindow inherits Window {
                         // enabled so additional participants can join at any
                         // time. Session/control status lives in the footer bar.
                         if root.connected && root.host_enabled && root.pairing_code != "" : Rectangle {
-                            width: 310px;
+                            width: 340px;
                             height: 188px;
                             border-radius: 20px;
                             background: @linear-gradient(135deg, #101F33 0%, #0B131E 100%);
@@ -232,7 +232,10 @@ export component MainWindow inherits Window {
 
                             VerticalLayout {
                                 alignment: center;
-                                padding: 22px;
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 22px;
+                                padding-bottom: 22px;
                                 spacing: 9px;
 
                                 Text {
@@ -244,12 +247,14 @@ export component MainWindow inherits Window {
                                     horizontal-alignment: center;
                                 }
 
+                                // Sized so six wide letters (e.g. WWWWWW) fit
+                                // inside the 312px inner card width.
                                 Text {
                                     text: root.pairing_code;
                                     color: #F8FAFC;
-                                    font-size: 50px;
+                                    font-size: 44px;
                                     font-weight: 800;
-                                    letter-spacing: 11px;
+                                    letter-spacing: 6px;
                                     horizontal-alignment: center;
                                 }
 
@@ -333,21 +338,6 @@ export component MainWindow inherits Window {
                         vertical-stretch: 1;
                         alignment: center;
                         spacing: 10px;
-
-                        Text {
-                            text: "SERVER URL";
-                            color: #64748B;
-                            font-size: 10px;
-                            font-weight: 700;
-                            letter-spacing: 1.3px;
-                        }
-
-                        TextField {
-                            text: root.server_url;
-                            edited(value) => {
-                                root.server_url = value;
-                            }
-                        }
 
                         Text {
                             text: "PAIRING CODE";
@@ -526,12 +516,26 @@ export component SessionWindow inherits Window {
     in-out property <string> fps_text: "0 fps";
     in-out property <string> resolution_text: "—";
     in-out property <string> video_mode: "auto";
+    in-out property <bool> hide_local_cursor: false;
+    in-out property <bool> relative_mouse: false;
+    in-out property <image> remote_cursor_image;
+    in-out property <bool> remote_cursor_visible: false;
+    in-out property <float> remote_cursor_x: 0.0;
+    in-out property <float> remote_cursor_y: 0.0;
+    in-out property <float> remote_cursor_width: 0.0;
+    in-out property <float> remote_cursor_height: 0.0;
 
     // Floating widget state: circular button at top-left by default; clicking
     // it expands the bar, clicking it again collapses back to the button.
     in-out property <bool> expanded: false;
     in-out property <length> bar_x: 14px;
     in-out property <length> bar_y: 14px;
+    // Floating toolbar hit rectangle in window logical coordinates; used by
+    // the C++ input bridge to keep toolbar clicks local.
+    out property <length> floating_hit_left: root.bar_x;
+    out property <length> floating_hit_top: root.bar_y;
+    out property <length> floating_hit_right: root.bar_x + (root.expanded ? 950px : 42px);
+    out property <length> floating_hit_bottom: root.bar_y + 42px;
     property <length> drag_grab_x: 0px;
     property <length> drag_grab_y: 0px;
     property <length> drag_start_x: 0px;
@@ -543,6 +547,7 @@ export component SessionWindow inherits Window {
     callback disconnect_session();
     callback cycle_resolution();
     callback open_diagnostics();
+    callback toggle_relative_mouse();
 
     property <string> video_mode_text:
         root.video_mode == "auto" ? "Auto"
@@ -622,11 +627,30 @@ export component SessionWindow inherits Window {
         }
     }
 
+    // Transparent full-window input surface. It hides the local OS pointer
+    // while the remote cursor is drawn (or embedded in the video); the
+    // floating toolbar controls sit above it and override the cursor style.
+    session_pointer := TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: root.hide_local_cursor ? MouseCursor.none : MouseCursor.default;
+    }
+
+    if root.remote_cursor_visible : Image {
+        x: root.remote_cursor_x * 1px;
+        y: root.remote_cursor_y * 1px;
+        width: root.remote_cursor_width * 1px;
+        height: root.remote_cursor_height * 1px;
+        source: root.remote_cursor_image;
+    }
+
     // Floating FAB that expands into a compact glass toolbar.
     floating := Rectangle {
         x: root.bar_x;
         y: root.bar_y;
-        width: root.expanded ? 820px : 42px;
+        width: root.expanded ? 950px : 42px;
         height: 42px;
         border-radius: 21px;
         background: #0D131DF2;
@@ -865,6 +889,15 @@ export component SessionWindow inherits Window {
                 }
             }
 
+            if root.control_state == "granted" : FloatingButton {
+                label: root.relative_mouse ? "Relative ON" : "Relative";
+                primary: root.relative_mouse;
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    root.toggle_relative_mouse();
+                }
+            }
+
             FloatingButton {
                 label: "Diag";
                 y: (parent.height - self.height) / 2;
@@ -886,7 +919,7 @@ export component SessionWindow inherits Window {
 
 export component SettingsWindow inherits Window {
     width: 780px;
-    height: 980px;
+    height: 760px;
     title: "NeoDesk Settings";
     background: #0A0E14;
 
@@ -911,6 +944,21 @@ export component SettingsWindow inherits Window {
     in-out property <bool> capture_permission_granted: false;
     in-out property <bool> hardware_encoder: true;
     in-out property <bool> hardware_decoder: true;
+    in-out property <string> network_signaling_url: "";
+    in-out property <string> network_stun_servers: "";
+    in-out property <string> network_turn_url: "";
+    in-out property <string> network_turn_username: "";
+    in-out property <string> network_turn_credential: "";
+    in-out property <string> network_status: "";
+    in-out property <bool> network_status_error: false;
+    in-out property <string> network_config_path: "";
+
+    // Outermost scrollbar: hidden until the user scrolls.
+    property <bool> scrollbar_visible: false;
+    property <length> scrollbar_track_height: max(0px, root.height - 28px);
+    property <length> scrollbar_max_scroll: max(1px, scroll_view.content-height - scroll_view.visible-height);
+    property <length> scrollbar_thumb_height: min(root.scrollbar_track_height, max(36px, root.scrollbar_track_height * scroll_view.visible-height / max(1px, scroll_view.content-height)));
+    property <length> scrollbar_thumb_y: (root.scrollbar_track_height - root.scrollbar_thumb_height) * min(1, max(0, -scroll_view.content-y / root.scrollbar_max_scroll));
 
     callback close_settings();
     callback toggle_host(bool);
@@ -919,6 +967,7 @@ export component SettingsWindow inherits Window {
     callback open_diagnostics();
     callback set_hardware_encoder(bool);
     callback set_hardware_decoder(bool);
+    callback save_network_settings();
 
     Rectangle {
         x: 0;
@@ -935,12 +984,26 @@ export component SettingsWindow inherits Window {
         background: @linear-gradient(180deg, #111B2E 0%, #0A0E1400 100%);
     }
 
-    VerticalLayout {
-        padding-left: 26px;
-        padding-right: 26px;
-        padding-top: 22px;
-        padding-bottom: 22px;
-        spacing: 16px;
+    scroll_view := ScrollView {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+        scrolled => {
+            root.scrollbar_visible = true;
+            scrollbar_timer.restart();
+        }
+
+        VerticalLayout {
+            width: parent.width;
+            padding-left: 26px;
+            padding-right: 26px;
+            padding-top: 22px;
+            padding-bottom: 22px;
+            spacing: 16px;
 
         HorizontalLayout {
             height: 44px;
@@ -959,7 +1022,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 Text {
-                    text: "Hosting configuration and runtime diagnostics";
+                    text: "Hosting, network and runtime diagnostics";
                     color: #718096;
                     font-size: 12px;
                 }
@@ -1038,6 +1101,168 @@ export component SettingsWindow inherits Window {
                             root.request_permission("input");
                         }
                     }
+                }
+            }
+        }
+
+        // Network infrastructure (signaling + ICE servers)
+        Rectangle {
+            border-radius: 16px;
+            background: @linear-gradient(135deg, #121924 0%, #0E131C 100%);
+            border-width: 1px;
+            border-color: #202A38;
+
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 16px;
+                padding-bottom: 16px;
+                spacing: 8px;
+
+                Text {
+                    text: "NETWORK & ICE";
+                    color: #38BDF8;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 1.5px;
+                }
+
+                Text {
+                    text: "Signaling and STUN/TURN servers are stored on this device and applied to new connections. STUN/TURN are optional; LAN direct discovery is not available yet.";
+                    color: #94A3B8;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Signaling server";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 150px;
+                        vertical-alignment: center;
+                    }
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        text: root.network_signaling_url;
+                        placeholder: "ws://host:port (optional)";
+                        edited(value) => {
+                            root.network_signaling_url = value;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "STUN servers";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 150px;
+                        vertical-alignment: center;
+                    }
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        text: root.network_stun_servers;
+                        placeholder: "stun:host:3478, stun:host2:3478";
+                        edited(value) => {
+                            root.network_stun_servers = value;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "TURN server";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 150px;
+                        vertical-alignment: center;
+                    }
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        text: root.network_turn_url;
+                        placeholder: "turn:host:3478";
+                        edited(value) => {
+                            root.network_turn_url = value;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "TURN credentials";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 150px;
+                        vertical-alignment: center;
+                    }
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        text: root.network_turn_username;
+                        placeholder: "username";
+                        edited(value) => {
+                            root.network_turn_username = value;
+                        }
+                    }
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        text: root.network_turn_credential;
+                        placeholder: "credential";
+                        edited(value) => {
+                            root.network_turn_credential = value;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 38px;
+                    spacing: 12px;
+
+                    ActionButton {
+                        label: "Save network";
+                        primary: true;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.save_network_settings();
+                        }
+                    }
+
+                    Text {
+                        text: root.network_status;
+                        color: root.network_status_error ? #FDA4AF : #86EFAC;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    text: root.network_config_path != "" ? ("Config file: " + root.network_config_path) : "";
+                    color: #64748B;
+                    font-size: 11px;
+                    overflow: elide;
                 }
             }
         }
@@ -1363,6 +1588,34 @@ export component SettingsWindow inherits Window {
                     value: root.status_message;
                 }
             }
+        }
+        }
+    }
+
+    scrollbar_timer := Timer {
+        interval: 900ms;
+        running: false;
+        triggered => {
+            root.scrollbar_visible = false;
+        }
+    }
+
+    if scroll_view.content-height > scroll_view.visible-height : Rectangle {
+        x: root.width - 14px;
+        y: 14px;
+        width: 4px;
+        height: root.scrollbar_track_height;
+        border-radius: 2px;
+        background: transparent;
+        opacity: root.scrollbar_visible ? 1.0 : 0.0;
+        animate opacity { duration: 180ms; easing: ease-out; }
+
+        Rectangle {
+            width: parent.width;
+            height: root.scrollbar_thumb_height;
+            y: root.scrollbar_thumb_y;
+            border-radius: 2px;
+            background: #94A3B8D9;
         }
     }
 }

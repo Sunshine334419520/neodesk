@@ -20,6 +20,10 @@ enum class InputEventType : std::uint8_t {
   MouseWheel = 4,
   KeyDown = 5,
   KeyUp = 6,
+  MouseMoveRelative = 7,
+  MouseButtonDownRelative = 8,
+  MouseButtonUpRelative = 9,
+  MouseWheelRelative = 10,
 };
 
 inline constexpr std::uint8_t kModifierShift = 1u << 0;
@@ -57,6 +61,9 @@ struct InputEvent {
   std::uint16_t y = 0;
   std::int32_t wheel_delta_x = 0;
   std::int32_t wheel_delta_y = 0;
+  // Relative mouse deltas (screen coordinates: +x right, +y down).
+  std::int32_t delta_x = 0;
+  std::int32_t delta_y = 0;
   MouseButton button = MouseButton::Left;
 
   // Keyboard fields (v0 key_code = USB HID Usage ID).

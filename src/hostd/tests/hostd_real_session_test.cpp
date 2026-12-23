@@ -92,12 +92,32 @@ class FakeScreenCapturer final : public ScreenCapturer {
 
   ScreenCaptureResult<void> Start(const ScreenCaptureConfig& config,
                                   ScreenFrameCallback on_frame,
-                                  ScreenCaptureErrorCallback) override {
+                                  ScreenCaptureErrorCallback,
+                                  neodesk::platform::ScreenCursorCallback on_cursor) override {
     state_->start_calls.fetch_add(1);
     config_ = config;
     state_->last_max_width.store(config.max_width);
     state_->last_max_height.store(config.max_height);
     callback_ = std::move(on_frame);
+    if (on_cursor) {
+      neodesk::platform::ScreenCursor cursor;
+      cursor.visible = true;
+      cursor.x = 16;
+      cursor.y = 24;
+      cursor.display_width = 320;
+      cursor.display_height = 180;
+      cursor.shape_id = 42;
+      cursor.width = 2;
+      cursor.height = 2;
+      cursor.hotspot_x = 0;
+      cursor.hotspot_y = 0;
+      cursor.bgra.assign(16, 0xFF);
+      on_cursor(cursor);
+      cursor.bgra.clear();
+      cursor.x = 40;
+      cursor.y = 50;
+      on_cursor(cursor);
+    }
     running_.store(true);
     worker_ = std::thread([this] { Loop(); });
     return {};
@@ -229,9 +249,14 @@ struct FakeInjectorState {
   int move_count = 0;
   int key_count = 0;
   int mouse_button_count = 0;
+  int relative_move_count = 0;
+  int relative_button_count = 0;
+  int relative_wheel_count = 0;
   int release_all_count = 0;
   std::uint16_t last_x = 0;
   std::uint16_t last_y = 0;
+  std::int32_t last_delta_x = 0;
+  std::int32_t last_delta_y = 0;
   std::uint32_t last_hid = 0;
 };
 
@@ -262,6 +287,33 @@ class FakeInjector final : public InputInjector {
                                      std::uint8_t) override {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->events.push_back("wheel");
+    return {};
+  }
+  InputResult<void> InjectMouseMoveRelative(std::int32_t dx, std::int32_t dy,
+                                            std::uint8_t,
+                                            std::uint8_t) override {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->events.push_back("relative_move");
+    state_->relative_move_count++;
+    state_->last_delta_x = dx;
+    state_->last_delta_y = dy;
+    return {};
+  }
+  InputResult<void> InjectMouseButtonRelative(bool, MouseButton, std::uint8_t,
+                                              std::uint8_t) override {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->events.push_back("relative_button");
+    state_->relative_button_count++;
+    return {};
+  }
+  InputResult<void> InjectMouseWheelRelative(std::int32_t dx, std::int32_t dy,
+                                             std::uint8_t,
+                                             std::uint8_t) override {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->events.push_back("relative_wheel");
+    state_->relative_wheel_count++;
+    state_->last_delta_x = dx;
+    state_->last_delta_y = dy;
     return {};
   }
   InputResult<void> InjectKey(bool, std::uint32_t hid, std::uint32_t,
@@ -376,6 +428,12 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
       enabled->at("pairing_code").get<std::string>();
   ASSERT_EQ(pairing_code.size(), 6u);
   EXPECT_EQ(enabled->at("session_state").get<std::string>(), "pairing");
+  // Signaling registration is asynchronous; wait until the server has the
+  // Host's locally generated pairing code before joining as a Controller.
+  ASSERT_TRUE(WaitUntil([&] {
+    auto snap = client->Call("host.status", nlohmann::json::object(), 1000ms);
+    return snap && snap->value("signaling_state", "") == "connected";
+  }, 5000ms));
 
   CollectingSink sink;
   neodesk::client::ControllerSessionOptions controller_options;
@@ -387,6 +445,36 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
   controller_options.video_sink = &sink;
   std::atomic<int> controller_changes{0};
   controller_options.on_state_changed = [&] { controller_changes++; };
+  std::mutex cursor_mutex;
+  std::atomic<int> cursor_shapes{0};
+  std::atomic<int> cursor_states{0};
+  std::uint64_t last_cursor_shape_id = 0;
+  std::uint64_t last_cursor_state_shape_id = 0;
+  int last_cursor_state_x = -1;
+  int last_cursor_state_y = -1;
+  int last_cursor_state_display_w = 0;
+  int last_cursor_state_display_h = 0;
+  bool last_cursor_visible = false;
+  neodesk::client::RemoteCursorState::Mode last_cursor_mode =
+      neodesk::client::RemoteCursorState::Mode::Unknown;
+  controller_options.on_cursor_shape =
+      [&](const neodesk::client::RemoteCursorShape& shape) {
+        std::lock_guard<std::mutex> lock(cursor_mutex);
+        last_cursor_shape_id = shape.id;
+        cursor_shapes.fetch_add(1);
+      };
+  controller_options.on_cursor_state =
+      [&](const neodesk::client::RemoteCursorState& state) {
+        std::lock_guard<std::mutex> lock(cursor_mutex);
+        last_cursor_state_shape_id = state.shape_id;
+        last_cursor_state_x = state.x;
+        last_cursor_state_y = state.y;
+        last_cursor_state_display_w = state.display_width;
+        last_cursor_state_display_h = state.display_height;
+        last_cursor_visible = state.visible;
+        last_cursor_mode = state.mode;
+        cursor_states.fetch_add(1);
+      };
   auto controller = ControllerSession::Create(std::move(controller_options));
   auto started = controller->Start();
   ASSERT_TRUE(started.has_value()) << started.error().message;
@@ -399,6 +487,30 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
     return controller->Snapshot().value("control_ready", false);
   }, 5000ms))
       << controller->Snapshot().dump();
+  ASSERT_TRUE(WaitUntil([&] {
+    std::lock_guard<std::mutex> lock(cursor_mutex);
+    return cursor_shapes.load() >= 1 &&
+           last_cursor_state_display_w == 320;
+  }, 5000ms))
+      << "cursor state=" << cursor_states.load()
+      << " shape=" << cursor_shapes.load();
+  {
+    std::lock_guard<std::mutex> lock(cursor_mutex);
+#if defined(_WIN32)
+    EXPECT_EQ(last_cursor_mode,
+              neodesk::client::RemoteCursorState::Mode::Separate);
+#else
+    EXPECT_EQ(last_cursor_mode,
+              neodesk::client::RemoteCursorState::Mode::Embedded);
+#endif
+    EXPECT_EQ(last_cursor_shape_id, 42u);
+    EXPECT_EQ(last_cursor_state_shape_id, 42u);
+    EXPECT_EQ(last_cursor_state_x, 40);
+    EXPECT_EQ(last_cursor_state_y, 50);
+    EXPECT_EQ(last_cursor_state_display_w, 320);
+    EXPECT_EQ(last_cursor_state_display_h, 180);
+    EXPECT_TRUE(last_cursor_visible);
+  }
 
   // Wait for host session to become connected and capture running.
   auto status = [&] {
@@ -447,6 +559,48 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
     std::lock_guard<std::mutex> lock(injector_state->mutex);
     EXPECT_EQ(injector_state->last_x, 12345);
     EXPECT_EQ(injector_state->last_y, 23456);
+  }
+
+  ControllerInputEvent relative_move;
+  relative_move.type = ControllerInputEvent::Type::MouseMove;
+  relative_move.relative = true;
+  relative_move.delta_x = 7;
+  relative_move.delta_y = -3;
+  ASSERT_TRUE(controller->SendInput(relative_move).has_value());
+  ASSERT_TRUE(WaitUntil([&] {
+    std::lock_guard<std::mutex> lock(injector_state->mutex);
+    return injector_state->relative_move_count >= 1;
+  }, 3000ms));
+  {
+    std::lock_guard<std::mutex> lock(injector_state->mutex);
+    EXPECT_EQ(injector_state->last_delta_x, 7);
+    EXPECT_EQ(injector_state->last_delta_y, -3);
+  }
+
+  ControllerInputEvent relative_button;
+  relative_button.type = ControllerInputEvent::Type::MouseButtonDown;
+  relative_button.relative = true;
+  relative_button.button = 1;
+  ASSERT_TRUE(controller->SendInput(relative_button).has_value());
+  ASSERT_TRUE(WaitUntil([&] {
+    std::lock_guard<std::mutex> lock(injector_state->mutex);
+    return injector_state->relative_button_count >= 1;
+  }, 3000ms));
+
+  ControllerInputEvent relative_wheel;
+  relative_wheel.type = ControllerInputEvent::Type::MouseWheel;
+  relative_wheel.relative = true;
+  relative_wheel.wheel_delta_x = 0;
+  relative_wheel.wheel_delta_y = 120;
+  ASSERT_TRUE(controller->SendInput(relative_wheel).has_value());
+  ASSERT_TRUE(WaitUntil([&] {
+    std::lock_guard<std::mutex> lock(injector_state->mutex);
+    return injector_state->relative_wheel_count >= 1;
+  }, 3000ms));
+  {
+    std::lock_guard<std::mutex> lock(injector_state->mutex);
+    EXPECT_EQ(injector_state->last_delta_x, 0);
+    EXPECT_EQ(injector_state->last_delta_y, 120);
   }
 
   ControllerInputEvent key;
@@ -728,6 +882,10 @@ TEST(HostdRealSessionTest, SoftwareEncodeHardwareDecodeLoopback) {
   const std::string pairing_code =
       enabled->at("pairing_code").get<std::string>();
   ASSERT_EQ(pairing_code.size(), 6u);
+  ASSERT_TRUE(WaitUntil([&] {
+    auto snap = client->Call("host.status", nlohmann::json::object(), 1000ms);
+    return snap && snap->value("signaling_state", "") == "connected";
+  }, 5000ms));
 
   CollectingSink sink;
   neodesk::client::ControllerSessionOptions controller_options;

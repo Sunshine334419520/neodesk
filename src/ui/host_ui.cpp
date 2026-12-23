@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <memory>
@@ -12,10 +13,12 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <slint.h>
 
 #include "client/video_presenter.h"
+#include "config/config.h"
 #include "ipc/client.h"
 #include "main_window.h"
 #include "platform/input.h"
@@ -31,10 +34,12 @@
 void* NeoSlintAppKitViewRaw(slint::Window* window);
 bool NeoSlintConfigureWindow(slint::Window* window, bool dark, bool resizable);
 void NeoSlintFocusWindow(slint::Window* window);
+bool NeoSlintWindowIsActive(slint::Window* window);
 #elif defined(_WIN32)
 void* NeoSlintWin32HwndRaw(slint::Window* window);
 bool NeoSlintConfigureWindow(slint::Window* window, bool dark, bool resizable);
 void NeoSlintFocusWindow(slint::Window* window);
+bool NeoSlintWindowIsActive(slint::Window* window);
 #endif
 
 namespace neodesk::ui {
@@ -44,8 +49,6 @@ using neodesk::ipc::IpcClient;
 using neodesk::ipc::JsonResult;
 
 // Floating bar overlay hit region (matches the session window layout).
-constexpr double kFloatingBarReserveHeight = 80.0;
-constexpr double kFloatingBarMaxWidth = 700.0;
 
 std::string StatusForState(bool connected, const nlohmann::json& state) {
   if (!connected) {
@@ -59,6 +62,7 @@ std::string StatusForState(bool connected, const nlohmann::json& state) {
   const std::string holder = state.value("lease_holder", "");
   const std::string session_state = state.value("session_state", "idle");
   const std::string pairing_code = state.value("pairing_code", "");
+  const std::string signaling_state = state.value("signaling_state", "");
   std::string capture_state = "disabled";
   if (state.contains("capture") && state["capture"].is_object()) {
     capture_state = state["capture"].value("state", "disabled");
@@ -72,6 +76,9 @@ std::string StatusForState(bool connected, const nlohmann::json& state) {
   if (lease_state == "granted") {
     return holder.empty() ? "Remote control active"
                           : ("Remote control active — " + holder);
+  }
+  if (signaling_state == "error") {
+    return "Hosting enabled — signaling unavailable";
   }
   if (session_state == "connecting") {
     return "Controller connecting";
@@ -769,6 +776,51 @@ void UpdateMainSessionSummary(MainWindow& window,
   window.set_session_summary(slint::SharedString(summary));
 }
 
+struct VideoRectD {
+  double x = 0.0;
+  double y = 0.0;
+  double width = 0.0;
+  double height = 0.0;
+};
+
+VideoRectD ComputeVideoContentRect(double window_w, double window_h,
+                                   int frame_w, int frame_h,
+                                   const platform::VideoSurfaceConfig& config) {
+  const double left = std::max(0.0, static_cast<double>(config.left_inset_logical));
+  const double top = std::max(0.0, static_cast<double>(config.top_inset_logical));
+  const double right = std::max(0.0, static_cast<double>(config.right_inset_logical));
+  const double bottom = std::max(0.0, static_cast<double>(config.bottom_inset_logical));
+  const double avail_w = std::max(0.0, window_w - left - right);
+  const double avail_h = std::max(0.0, window_h - top - bottom);
+  if (avail_w <= 0.0 || avail_h <= 0.0) {
+    return VideoRectD{left, top, avail_w, avail_h};
+  }
+  if (frame_w <= 0 || frame_h <= 0) {
+    return VideoRectD{left, top, avail_w, avail_h};
+  }
+  const double fw = static_cast<double>(frame_w);
+  const double fh = static_cast<double>(frame_h);
+  switch (config.fit) {
+    case platform::VideoFit::Fill:
+      return VideoRectD{left, top, avail_w, avail_h};
+    case platform::VideoFit::Cover: {
+      const double scale = std::max(avail_w / fw, avail_h / fh);
+      const double w = fw * scale;
+      const double h = fh * scale;
+      return VideoRectD{left + (avail_w - w) * 0.5,
+                        top + (avail_h - h) * 0.5, w, h};
+    }
+    case platform::VideoFit::Contain:
+    default: {
+      const double scale = std::min(avail_w / fw, avail_h / fh);
+      const double w = fw * scale;
+      const double h = fh * scale;
+      return VideoRectD{left + (avail_w - w) * 0.5,
+                        top + (avail_h - h) * 0.5, w, h};
+    }
+  }
+}
+
 std::string Trim(std::string value) {
   while (!value.empty() &&
          (value.back() == ' ' || value.back() == '\t' ||
@@ -800,6 +852,142 @@ struct HostUi::Impl {
     explicit SessionUi(slint::ComponentHandle<SessionWindow> win)
         : window(std::move(win)) {}
 
+    void UpdateCursorOverlay() {
+      const auto physical = window->window().size();
+      float scale = window->window().scale_factor();
+      if (!(scale > 0.0f)) {
+        scale = 1.0f;
+      }
+      const double window_w =
+          physical.width > 0 ? static_cast<double>(physical.width) / scale
+                             : 1.0;
+      const double window_h =
+          physical.height > 0 ? static_cast<double>(physical.height) / scale
+                              : 1.0;
+      int frame_w = video_width;
+      int frame_h = video_height;
+      if (frame_w <= 0 || frame_h <= 0) {
+        frame_w = cursor_display_width;
+        frame_h = cursor_display_height;
+      }
+      const VideoRectD content =
+          ComputeVideoContentRect(window_w, window_h, frame_w, frame_h,
+                                  video_config);
+      const bool hide_local =
+          window->get_video_active() &&
+          (relative_mouse ||
+           (cursor_mode_known && video_active_for_cursor &&
+            (!cursor_separate || cursor_shape_valid)));
+      window->set_hide_local_cursor(hide_local);
+      window->set_relative_mouse(relative_mouse);
+
+      bool show = false;
+      double draw_x = 0.0;
+      double draw_y = 0.0;
+      double draw_w = 0.0;
+      double draw_h = 0.0;
+      if (cursor_mode_known && cursor_separate && cursor_visible &&
+          cursor_shape_valid && cursor_display_width > 0 &&
+          cursor_display_height > 0 &&
+          cursor_shape_id == cursor_state_shape_id && content.width > 0.0 &&
+          content.height > 0.0) {
+        const double sx =
+            content.width / static_cast<double>(cursor_display_width);
+        const double sy =
+            content.height / static_cast<double>(cursor_display_height);
+        draw_x = content.x + static_cast<double>(cursor_x) * sx;
+        draw_y = content.y + static_cast<double>(cursor_y) * sy;
+        draw_w = static_cast<double>(cursor_shape_width) * sx;
+        draw_h = static_cast<double>(cursor_shape_height) * sy;
+        show = draw_w > 0.0 && draw_h > 0.0;
+      }
+      if (show) {
+        window->set_remote_cursor_x(static_cast<float>(draw_x));
+        window->set_remote_cursor_y(static_cast<float>(draw_y));
+        window->set_remote_cursor_width(static_cast<float>(draw_w));
+        window->set_remote_cursor_height(static_cast<float>(draw_h));
+        window->set_remote_cursor_image(cursor_image);
+      }
+      window->set_remote_cursor_visible(show);
+    }
+
+    VideoRectD ContentRect(double window_w, double window_h) const {
+      int frame_w = video_width;
+      int frame_h = video_height;
+      if (frame_w <= 0 || frame_h <= 0) {
+        frame_w = cursor_display_width;
+        frame_h = cursor_display_height;
+      }
+      return ComputeVideoContentRect(window_w, window_h, frame_w, frame_h,
+                                     video_config);
+    }
+
+    void ResetCursorState() {
+      cursor_mode_known = false;
+      cursor_separate = false;
+      cursor_visible = false;
+      cursor_x = 0;
+      cursor_y = 0;
+      cursor_display_width = 0;
+      cursor_display_height = 0;
+      cursor_state_shape_id = 0;
+      cursor_shape_valid = false;
+      cursor_shape_id = 0;
+      cursor_shape_width = 0;
+      cursor_shape_height = 0;
+      cursor_shape_hotspot_x = 0;
+      cursor_shape_hotspot_y = 0;
+      cursor_image = slint::Image();
+      window->set_remote_cursor_visible(false);
+      window->set_hide_local_cursor(false);
+    }
+
+    void ApplyCursorState(bool mode_known, bool separate, bool visible,
+                          int x, int y, int display_width, int display_height,
+                          std::uint64_t shape_id) {
+      cursor_mode_known = mode_known;
+      cursor_separate = separate;
+      cursor_visible = visible;
+      cursor_x = x;
+      cursor_y = y;
+      cursor_display_width = display_width;
+      cursor_display_height = display_height;
+      cursor_state_shape_id = shape_id;
+      UpdateCursorOverlay();
+    }
+
+    void ApplyCursorShape(std::uint64_t id, int width, int height,
+                          int hotspot_x, int hotspot_y,
+                          const std::vector<std::uint8_t>& bgra) {
+      if (width <= 0 || height <= 0 || width > 128 || height > 128 ||
+          bgra.size() < static_cast<size_t>(width) * height * 4) {
+        return;
+      }
+      slint::SharedPixelBuffer<slint::Rgba8Pixel> buffer(
+          static_cast<std::uint32_t>(width),
+          static_cast<std::uint32_t>(height));
+      auto* dst = buffer.begin();
+      for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i) {
+        const std::uint8_t b = bgra[i * 4 + 0];
+        const std::uint8_t g = bgra[i * 4 + 1];
+        const std::uint8_t r = bgra[i * 4 + 2];
+        const std::uint8_t a = bgra[i * 4 + 3];
+        dst[i].r = r;
+        dst[i].g = g;
+        dst[i].b = b;
+        dst[i].a = a;
+      }
+      cursor_image = slint::Image(std::move(buffer));
+      cursor_shape_valid = true;
+      cursor_shape_id = id;
+      cursor_shape_width = width;
+      cursor_shape_height = height;
+      cursor_shape_hotspot_x = hotspot_x;
+      cursor_shape_hotspot_y = hotspot_y;
+      window->set_remote_cursor_image(cursor_image);
+      UpdateCursorOverlay();
+    }
+
     slint::ComponentHandle<SessionWindow> window;
     std::unique_ptr<platform::VideoSurface> video_surface;
     std::unique_ptr<client::VideoSurfaceSink> video_sink;
@@ -809,6 +997,27 @@ struct HostUi::Impl {
     std::string pairing_code;
     bool video_attached = false;
     bool configured = false;
+
+    platform::VideoSurfaceConfig video_config;
+    int video_width = 0;
+    int video_height = 0;
+    bool video_active_for_cursor = false;
+    bool relative_mouse = false;
+    bool cursor_mode_known = false;
+    bool cursor_separate = false;
+    bool cursor_visible = false;
+    int cursor_x = 0;
+    int cursor_y = 0;
+    int cursor_display_width = 0;
+    int cursor_display_height = 0;
+    std::uint64_t cursor_state_shape_id = 0;
+    bool cursor_shape_valid = false;
+    std::uint64_t cursor_shape_id = 0;
+    int cursor_shape_width = 0;
+    int cursor_shape_height = 0;
+    int cursor_shape_hotspot_x = 0;
+    int cursor_shape_hotspot_y = 0;
+    slint::Image cursor_image;
   };
 
   Options options;
@@ -821,6 +1030,10 @@ struct HostUi::Impl {
   bool main_window_configured = false;
   bool capture_permission_requested_ = false;
   bool hardware_decoder_ = true;
+  std::string config_path_;
+  config::AppConfig config_;
+  config::NetworkConfig network_config_;
+  std::string config_load_error_;
   int settings_refresh_ticks_ = 0;
   bool first_frame_logged_ = false;
   std::chrono::steady_clock::time_point last_fps_sample_{};
@@ -846,7 +1059,7 @@ struct HostUi::Impl {
     int refresh_ticks = 0;
   };
 
-  std::unique_ptr<SessionUi> session_ui;
+  std::shared_ptr<SessionUi> session_ui;
   std::unique_ptr<SettingsUi> settings_ui;
   std::unique_ptr<DiagnosticsUi> diagnostics_ui;
   bool host_diagnostics_request_pending_ = false;
@@ -1062,6 +1275,163 @@ struct HostUi::Impl {
     }
   }
 
+  std::string JoinStunServers() const {
+    std::string combined;
+    for (const std::string& server : network_config_.stun_servers) {
+      if (!combined.empty()) {
+        combined += ", ";
+      }
+      combined += server;
+    }
+    return combined;
+  }
+
+  std::vector<std::string> SplitStunServers(const std::string& text) const {
+    std::vector<std::string> servers;
+    std::string current;
+    auto flush = [&]() {
+      const std::string trimmed = Trim(std::move(current));
+      current.clear();
+      if (!trimmed.empty()) {
+        servers.push_back(trimmed);
+      }
+    };
+    for (const char ch : text) {
+      if (ch == ',' || ch == '\n' || ch == '\r' || ch == ';') {
+        flush();
+      } else {
+        current.push_back(ch);
+      }
+    }
+    flush();
+    return servers;
+  }
+
+  nlohmann::json NetworkConfigJson(const config::NetworkConfig& network) const {
+    nlohmann::json turns = nlohmann::json::array();
+    for (const auto& server : network.turn_servers) {
+      turns.push_back(nlohmann::json{{"url", server.url},
+                                     {"username", server.username},
+                                     {"credential", server.credential}});
+    }
+    return nlohmann::json{
+        {"mode", config::ConnectionModeName(network.mode)},
+        {"lan_discovery", network.lan_discovery},
+        {"signaling_url", network.signaling_url},
+        {"stun_servers", network.stun_servers},
+        {"turn_servers", std::move(turns)},
+    };
+  }
+
+  void PopulateNetworkFields() {
+    if (!settings_ui) {
+      return;
+    }
+    auto& sw = *settings_ui->window;
+    sw.set_network_signaling_url(
+        slint::SharedString(network_config_.signaling_url));
+    sw.set_network_stun_servers(
+        slint::SharedString(JoinStunServers()));
+    if (!network_config_.turn_servers.empty()) {
+      const auto& turn = network_config_.turn_servers.front();
+      sw.set_network_turn_url(slint::SharedString(turn.url));
+      sw.set_network_turn_username(slint::SharedString(turn.username));
+      sw.set_network_turn_credential(slint::SharedString(turn.credential));
+    } else {
+      sw.set_network_turn_url("");
+      sw.set_network_turn_username("");
+      sw.set_network_turn_credential("");
+    }
+    sw.set_network_status(slint::SharedString(config_load_error_));
+    sw.set_network_status_error(!config_load_error_.empty());
+    sw.set_network_config_path(slint::SharedString(config_path_));
+  }
+
+  void SaveNetworkSettings() {
+    if (!settings_ui) {
+      return;
+    }
+    auto& sw = *settings_ui->window;
+    config::AppConfig next = config_;
+    config::NetworkConfig& network = next.network;
+    network.signaling_url =
+        Trim(std::string(std::string_view(sw.get_network_signaling_url())));
+    network.stun_servers = SplitStunServers(
+        std::string(std::string_view(sw.get_network_stun_servers())));
+    network.turn_servers.clear();
+    const std::string turn_url =
+        Trim(std::string(std::string_view(sw.get_network_turn_url())));
+    if (!turn_url.empty()) {
+      config::TurnServer turn;
+      turn.url = turn_url;
+      turn.username =
+          Trim(std::string(std::string_view(sw.get_network_turn_username())));
+      turn.credential = Trim(
+          std::string(std::string_view(sw.get_network_turn_credential())));
+      network.turn_servers.push_back(std::move(turn));
+    }
+    config::NormalizeNetworkConfig(&network);
+    auto valid = config::ValidateConfig(next);
+    if (!valid) {
+      sw.set_network_status(slint::SharedString(valid.error().message));
+      sw.set_network_status_error(true);
+      return;
+    }
+    auto saved = config::SaveConfig(config_path_, next);
+    if (!saved) {
+      sw.set_network_status(slint::SharedString(saved.error().message));
+      sw.set_network_status_error(true);
+      return;
+    }
+    config_ = next;
+    network_config_ = config_.network;
+    config_load_error_.clear();
+    sw.set_network_status("Saved");
+    sw.set_network_status_error(false);
+    observability::Info("ui", "config.saved", "Network settings saved",
+                        {{"config_path", config_path_},
+                         {"signaling_url", network_config_.signaling_url},
+                         {"stun_count", network_config_.stun_servers.size()},
+                         {"turn_count", network_config_.turn_servers.size()}});
+
+    if (!client) {
+      return;
+    }
+    if (!client->IsConnected()) {
+      sw.set_network_status(
+          slint::SharedString("Saved to disk; hostd will apply it on start"));
+      return;
+    }
+    Impl* raw = this;
+    client->CallAsync(
+        "host.set_network_config", NetworkConfigJson(network_config_),
+        options.request_timeout,
+        [raw](JsonResult result) {
+          std::string status = "Saved and applied";
+          bool is_error = false;
+          if (result) {
+            nlohmann::json state = std::move(*result);
+            slint::invoke_from_event_loop([raw, state = std::move(state)]() {
+              if (!raw->stopped) {
+                raw->ApplyHostState(state, true);
+              }
+            });
+          } else {
+            status = "Saved; hostd update failed: " + result.error().message;
+            is_error = true;
+          }
+          slint::invoke_from_event_loop(
+              [raw, status = std::move(status), is_error]() {
+                if (raw->stopped || !raw->settings_ui) {
+                  return;
+                }
+                raw->settings_ui->window->set_network_status(
+                    slint::SharedString(status));
+                raw->settings_ui->window->set_network_status_error(is_error);
+              });
+        });
+  }
+
   void OpenSettings() {
     if (!settings_ui) {
       auto sw = SettingsWindow::create();
@@ -1090,11 +1460,13 @@ struct HostUi::Impl {
         hardware_decoder_ = enabled;
         UpdateSettingsState();
       });
+      sw->on_save_network_settings([this]() { SaveNetworkSettings(); });
       settings_ui = std::make_unique<SettingsUi>(sw);
       settings_ui->window->show();
     } else {
       settings_ui->window->show();
     }
+    PopulateNetworkFields();
     ConfigureSettingsWindowIfNeeded();
     UpdateSettingsState();
 #if defined(__APPLE__) || defined(_WIN32)
@@ -1110,7 +1482,7 @@ struct HostUi::Impl {
     Impl* raw = this;
     client->CallAsync(
         method, std::move(params), timeout,
-        [raw](JsonResult result) {
+        [raw, method](JsonResult result) {
           if (result) {
             nlohmann::json state = std::move(*result);
             slint::invoke_from_event_loop(
@@ -1121,6 +1493,9 @@ struct HostUi::Impl {
                 });
           } else {
             std::string message = result.error().message;
+            observability::Warn("ui", "ipc.request_failed",
+                                "Host RPC request failed",
+                                {{"method", method}, {"error", message}});
             slint::invoke_from_event_loop(
                 [raw, message = std::move(message)]() {
                   if (!raw->stopped) {
@@ -1227,6 +1602,39 @@ struct HostUi::Impl {
 #else
     input_capture->SetTargetWindow(nullptr);
 #endif
+    if (session_ui) {
+      input_capture->SetRelativeMode(session_ui->relative_mouse);
+    }
+  }
+
+  void SetRelativeMouseMode(bool enabled) {
+    if (!session_ui) {
+      return;
+    }
+    if (enabled &&
+        session_ui->window->get_control_state() != "granted") {
+      return;
+    }
+    if (session_ui->relative_mouse == enabled) {
+      return;
+    }
+    session_ui->relative_mouse = enabled;
+    if (input_capture && input_capture_started) {
+      input_capture->SetRelativeMode(enabled);
+    }
+    session_ui->window->set_relative_mouse(enabled);
+    session_ui->UpdateCursorOverlay();
+    observability::Info("ui", enabled ? "input.relative_mouse_on"
+                                      : "input.relative_mouse_off",
+                        enabled ? "Relative mouse mode enabled"
+                                : "Relative mouse mode disabled");
+  }
+
+  void ToggleRelativeMouse() {
+    if (!session_ui) {
+      return;
+    }
+    SetRelativeMouseMode(!session_ui->relative_mouse);
   }
 
   void HandleCapturedInput(const platform::CapturedInputEvent& event) {
@@ -1247,23 +1655,21 @@ struct HostUi::Impl {
     }
     const double width = std::max(1.0, event.window_width);
     const double height = std::max(1.0, event.window_height);
-    // Do not forward clicks over the floating status bar to the remote host.
-    if (event.window_y >=
-        event.window_height - kFloatingBarReserveHeight) {
-      const double bar_left =
-          (event.window_width - kFloatingBarMaxWidth) * 0.5;
-      if (event.window_x >= bar_left &&
-          event.window_x <= bar_left + kFloatingBarMaxWidth) {
-        return;
-      }
+    const VideoRectD content = session_ui->ContentRect(width, height);
+    const bool is_key = event.type == platform::CapturedInputEvent::Type::KeyDown ||
+                        event.type == platform::CapturedInputEvent::Type::KeyUp;
+    const bool is_mouse = !is_key;
+
+    // Ctrl+Alt+Shift+M leaves relative mouse mode (the local pointer is
+    // hidden and locked while relative mode is active).
+    if (session_ui->relative_mouse && event.type ==
+            platform::CapturedInputEvent::Type::KeyDown &&
+        event.hid_usage == 0x10 && (event.modifiers & 0x07) == 0x07) {
+      SetRelativeMouseMode(false);
+      return;
     }
-    const double nx = std::clamp(event.window_x / width, 0.0, 1.0);
-    const double ny = std::clamp(event.window_y / height, 0.0, 1.0);
-    controller_ui_metrics_->IncrementCounter("input.events_captured");
-    const auto send_start = std::chrono::steady_clock::now();
+
     client::ControllerInputEvent out;
-    out.x = static_cast<std::uint16_t>(std::lround(nx * 65535.0));
-    out.y = static_cast<std::uint16_t>(std::lround(ny * 65535.0));
     out.modifiers = event.modifiers;
     out.buttons = event.buttons;
     out.button = static_cast<std::uint8_t>(event.button);
@@ -1291,6 +1697,85 @@ struct HostUi::Impl {
         out.type = client::ControllerInputEvent::Type::KeyUp;
         break;
     }
+
+    if (session_ui->relative_mouse) {
+      if (out.type == client::ControllerInputEvent::Type::MouseMove) {
+        const double sx = (session_ui->cursor_display_width > 0 &&
+                           content.width > 0.0)
+                              ? static_cast<double>(session_ui->cursor_display_width) /
+                                    content.width
+                              : 1.0;
+        const double sy = (session_ui->cursor_display_height > 0 &&
+                           content.height > 0.0)
+                              ? static_cast<double>(session_ui->cursor_display_height) /
+                                    content.height
+                              : 1.0;
+        out.relative = true;
+        out.delta_x = static_cast<std::int32_t>(
+            std::lround(event.delta_x * sx));
+        out.delta_y = static_cast<std::int32_t>(
+            std::lround(event.delta_y * sy));
+        if (out.delta_x == 0 && out.delta_y == 0) {
+          return;
+        }
+      } else if (out.type == client::ControllerInputEvent::Type::MouseButtonDown ||
+                 out.type == client::ControllerInputEvent::Type::MouseButtonUp ||
+                 out.type == client::ControllerInputEvent::Type::MouseWheel) {
+        out.relative = true;
+      }
+      out.x = 0;
+      out.y = 0;
+    } else if (is_mouse) {
+      // Do not forward clicks over the floating toolbar to the remote host.
+      // Slint hit bounds are logical pixels; platform input events are in
+      // native window units (logical on macOS, physical on Windows).
+      const auto window_physical = session_ui->window->window().size();
+      float window_scale = session_ui->window->window().scale_factor();
+      if (!(window_scale > 0.0f)) {
+        window_scale = 1.0f;
+      }
+      const double logical_w =
+          window_physical.width > 0
+              ? static_cast<double>(window_physical.width) / window_scale
+              : width;
+      const double logical_h =
+          window_physical.height > 0
+              ? static_cast<double>(window_physical.height) / window_scale
+              : height;
+      const double event_per_logical_x = width / std::max(1.0, logical_w);
+      const double event_per_logical_y = height / std::max(1.0, logical_h);
+      const double bar_left =
+          session_ui->window->get_floating_hit_left() * event_per_logical_x;
+      const double bar_right =
+          session_ui->window->get_floating_hit_right() * event_per_logical_x;
+      const double bar_top =
+          session_ui->window->get_floating_hit_top() * event_per_logical_y;
+      const double bar_bottom =
+          session_ui->window->get_floating_hit_bottom() * event_per_logical_y;
+      if (event.window_x >= bar_left && event.window_x <= bar_right &&
+          event.window_y >= bar_top && event.window_y <= bar_bottom) {
+        return;
+      }
+      if (content.width <= 0.0 || content.height <= 0.0 ||
+          event.window_x < content.x ||
+          event.window_x > content.x + content.width ||
+          event.window_y < content.y ||
+          event.window_y > content.y + content.height) {
+        return;
+      }
+      const double nx = std::clamp(
+          (event.window_x - content.x) / content.width, 0.0, 1.0);
+      const double ny = std::clamp(
+          (event.window_y - content.y) / content.height, 0.0, 1.0);
+      out.x = static_cast<std::uint16_t>(std::lround(nx * 65535.0));
+      out.y = static_cast<std::uint16_t>(std::lround(ny * 65535.0));
+    } else {
+      out.x = 0;
+      out.y = 0;
+    }
+
+    controller_ui_metrics_->IncrementCounter("input.events_captured");
+    const auto send_start = std::chrono::steady_clock::now();
     auto sent = session->SendInput(out);
     if (sent) {
       controller_ui_metrics_->ObserveLatency(
@@ -1350,6 +1835,7 @@ struct HostUi::Impl {
     if (session_ui->window->get_video_active() != active) {
       session_ui->window->set_video_active(active);
     }
+    session_ui->video_active_for_cursor = active;
     if (session_ui->video_surface) {
       const auto surface_stats = session_ui->video_surface->Stats();
       controller_ui_metrics_->SetCounter(
@@ -1370,7 +1856,27 @@ struct HostUi::Impl {
       if (surface_stats.width > 0 && surface_stats.height > 0) {
         controller_ui_metrics_->SetGauge("video.width", surface_stats.width);
         controller_ui_metrics_->SetGauge("video.height", surface_stats.height);
+        session_ui->video_width = surface_stats.width;
+        session_ui->video_height = surface_stats.height;
       }
+    }
+    if (!connected && session_ui->cursor_mode_known) {
+      session_ui->ResetCursorState();
+      SetRelativeMouseMode(false);
+    }
+    if (session_ui->relative_mouse) {
+#if defined(__APPLE__) || defined(_WIN32)
+      if (!NeoSlintWindowIsActive(&session_ui->window->window())) {
+        SetRelativeMouseMode(false);
+      }
+#else
+      if (!active) {
+        SetRelativeMouseMode(false);
+      }
+#endif
+    }
+    if (active || session_ui->relative_mouse) {
+      session_ui->UpdateCursorOverlay();
     }
     if (session_ui->video_surface && active) {
       const auto stats = session_ui->video_surface->Stats();
@@ -1437,6 +1943,9 @@ struct HostUi::Impl {
       }
     } else {
       capture_permission_requested_ = false;
+      if (session_ui->relative_mouse) {
+        SetRelativeMouseMode(false);
+      }
       if (input_capture && input_capture_started) {
         input_capture->SetEnabled(false);
       }
@@ -1469,6 +1978,7 @@ struct HostUi::Impl {
     session_options.participant_id = "controller-" + std::to_string(options.pid);
     session_options.display_name = "NeoDesk Controller";
     session_options.hardware_decoder = hardware_decoder_;
+    session_options.ice_servers = config::BuildIceServers(network_config_);
     session_options.video_sink = session_ui->video_sink.get();
     session_options.on_state_changed = [weak_session, weak_main,
                                         weak_holder]() {
@@ -1495,6 +2005,45 @@ struct HostUi::Impl {
             }
           });
     };
+    std::weak_ptr<SessionUi> weak_ui = session_ui;
+    session_options.on_cursor_state =
+        [weak_ui](const client::RemoteCursorState& state) {
+          const bool mode_known =
+              state.mode != client::RemoteCursorState::Mode::Unknown;
+          const bool separate =
+              state.mode == client::RemoteCursorState::Mode::Separate;
+          const bool visible = state.visible;
+          const int x = state.x;
+          const int y = state.y;
+          const int display_width = state.display_width;
+          const int display_height = state.display_height;
+          const std::uint64_t shape_id = state.shape_id;
+          slint::invoke_from_event_loop([weak_ui, mode_known, separate,
+                                         visible, x, y, display_width,
+                                         display_height, shape_id]() {
+            if (auto ui = weak_ui.lock()) {
+              ui->ApplyCursorState(mode_known, separate, visible, x, y,
+                                   display_width, display_height, shape_id);
+            }
+          });
+        };
+    session_options.on_cursor_shape =
+        [weak_ui](const client::RemoteCursorShape& shape) {
+          const std::uint64_t id = shape.id;
+          const int width = shape.width;
+          const int height = shape.height;
+          const int hotspot_x = shape.hotspot_x;
+          const int hotspot_y = shape.hotspot_y;
+          std::vector<std::uint8_t> pixels = shape.bgra;
+          slint::invoke_from_event_loop(
+              [weak_ui, id, width, height, hotspot_x, hotspot_y,
+               pixels = std::move(pixels)]() mutable {
+                if (auto ui = weak_ui.lock()) {
+                  ui->ApplyCursorShape(id, width, height, hotspot_x,
+                                       hotspot_y, pixels);
+                }
+              });
+        };
     auto created = client::ControllerSession::Create(std::move(session_options));
     std::shared_ptr<client::ControllerSession> session(std::move(created));
     {
@@ -1611,12 +2160,16 @@ struct HostUi::Impl {
       FocusSession();
       return;
     }
-    const std::string server_url =
-        Trim(std::string(std::string_view(window->get_server_url())));
+    const std::string server_url = Trim(network_config_.signaling_url);
     const std::string code =
         Trim(std::string(std::string_view(window->get_join_code())));
-    if (server_url.empty() || code.empty()) {
-      window->set_connect_error("Server URL and pairing code are required");
+    if (server_url.empty()) {
+      window->set_connect_error(
+          "Configure a signaling server in Settings before connecting");
+      return;
+    }
+    if (code.empty()) {
+      window->set_connect_error("Pairing code is required");
       return;
     }
     window->set_connect_error("");
@@ -1644,7 +2197,7 @@ struct HostUi::Impl {
     session_window->window().set_size(
         slint::LogicalSize({1120.0f, 740.0f}));
 
-    auto ui = std::make_unique<SessionUi>(session_window);
+    auto ui = std::make_shared<SessionUi>(session_window);
     ui->server_url = server_url;
     ui->pairing_code = code;
     ui->video_surface = platform::CreateNativeVideoSurface();
@@ -1656,6 +2209,7 @@ struct HostUi::Impl {
       video_config.right_inset_logical = 0;
       video_config.fit = platform::VideoFit::Contain;
       video_config.vsync = true;
+      ui->video_config = video_config;
       ui->video_surface->SetConfig(video_config);
       auto metrics = controller_ui_metrics_;
       ui->video_surface->SetPresentationCallback(
@@ -1719,6 +2273,8 @@ struct HostUi::Impl {
     session_window->on_cycle_resolution([this]() { CycleResolution(); });
     session_window->on_open_diagnostics(
         [this]() { OpenDiagnostics("controller"); });
+    session_window->on_toggle_relative_mouse(
+        [this]() { ToggleRelativeMouse(); });
     auto close_flag = ui->close_requested;
     session_window->on_disconnect_session([close_flag]() {
       close_flag->store(true);
@@ -1757,9 +2313,13 @@ struct HostUi::Impl {
       session.reset();
     }
 #endif
+    if (session_ui && session_ui->relative_mouse) {
+      SetRelativeMouseMode(false);
+    }
     if (input_capture && input_capture_started) {
       input_capture->SetTargetWindow(nullptr);
       input_capture->SetEnabled(false);
+      input_capture->SetRelativeMode(false);
     }
     last_fps_sample_ = std::chrono::steady_clock::time_point{};
     last_fps_frames_ = 0;
@@ -1783,6 +2343,7 @@ struct HostUi::Impl {
     stopped = true;
     ui_timer.stop();
     if (input_capture) {
+      input_capture->SetRelativeMode(false);
       input_capture->SetTargetWindow(nullptr);
       input_capture->SetEnabled(false);
       if (input_capture_started) {
@@ -1826,9 +2387,21 @@ ipc::Result<std::unique_ptr<HostUi>> HostUi::Create(Options options) {
 
   auto impl = std::make_unique<Impl>(std::move(options), window);
   impl->weak_window = slint::ComponentWeakHandle<MainWindow>(window);
+  impl->config_path_ = impl->options.config_path.empty()
+                           ? config::DefaultConfigPath()
+                           : impl->options.config_path;
+  auto loaded_config = config::LoadConfig(impl->config_path_);
+  if (loaded_config) {
+    impl->config_ = *loaded_config;
+  } else {
+    impl->config_load_error_ = loaded_config.error().message;
+    observability::Warn("ui", "config.load_failed", "Failed to load config",
+                        {{"config_path", impl->config_path_},
+                         {"error", impl->config_load_error_}});
+  }
+  impl->network_config_ = impl->config_.network;
   if (!impl->options.default_server_url.empty()) {
-    window->set_server_url(
-        slint::SharedString(impl->options.default_server_url));
+    impl->network_config_.signaling_url = impl->options.default_server_url;
   }
 
   IpcClient::Options client_options;

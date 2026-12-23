@@ -74,13 +74,17 @@ Result<ControlPlaneClient> ControlPlaneClient::FromServerUrl(
 Result<CreateSessionResult> ControlPlaneClient::CreateSession(
     const std::string& host_id, const std::string& host_name,
     const std::vector<std::string>& capabilities,
-    std::chrono::milliseconds timeout) const {
+    std::chrono::milliseconds timeout,
+    const std::string& pairing_code) const {
   if (host_id.empty()) {
     return Error{ErrorCode::InvalidArgument, "host_id must not be empty"};
   }
   nlohmann::json body = {{"host_id", host_id},
                          {"host_name", host_name},
                          {"capabilities", capabilities}};
+  if (!pairing_code.empty()) {
+    body["pairing_code"] = pairing_code;
+  }
   auto response = net::SendHttpRequest("POST", base_url_ + "/api/v1/sessions",
                                        body.dump(), "application/json", timeout);
   if (!response) {

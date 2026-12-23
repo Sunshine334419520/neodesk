@@ -559,6 +559,118 @@ void CompositeCursorOnNv12(std::vector<std::uint8_t>& nv12, int target_w,
   }
 }
 
+std::uint64_t HashCursorShape(int width, int height, int hotspot_x,
+                              int hotspot_y,
+                              const std::vector<std::uint8_t>& bgra) {
+  std::uint64_t hash = 1469598103934665603ULL;
+  const auto mix = [&hash](std::uint8_t byte) {
+    hash ^= static_cast<std::uint64_t>(byte);
+    hash *= 1099511628211ULL;
+  };
+  const auto mix_u32 = [&mix](std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) {
+      mix(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFF));
+    }
+  };
+  mix_u32(static_cast<std::uint32_t>(width));
+  mix_u32(static_cast<std::uint32_t>(height));
+  mix_u32(static_cast<std::uint32_t>(hotspot_x));
+  mix_u32(static_cast<std::uint32_t>(hotspot_y));
+  for (std::uint8_t byte : bgra) {
+    mix(byte);
+  }
+  return hash == 0 ? 1 : hash;
+}
+
+bool RasterizeCursorShape(const CursorState& cursor,
+                          std::vector<std::uint8_t>& out_bgra, int& out_width,
+                          int& out_height, int& out_hotspot_x,
+                          int& out_hotspot_y) {
+  if (!cursor.valid || cursor.shape.empty() || cursor.info.Width == 0 ||
+      cursor.info.Height == 0) {
+    return false;
+  }
+  const int width = static_cast<int>(cursor.info.Width);
+  const int height = static_cast<int>(cursor.info.Height);
+  if (width <= 0 || height <= 0 || width > 128 || height > 128) {
+    return false;
+  }
+  out_width = width;
+  out_height = height;
+  out_hotspot_x = std::clamp(static_cast<int>(cursor.info.HotSpot.x), 0, width);
+  out_hotspot_y = std::clamp(static_cast<int>(cursor.info.HotSpot.y), 0, height);
+  out_bgra.assign(static_cast<size_t>(width) * height * 4, 0);
+  const int pitch = static_cast<int>(cursor.info.Pitch);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const size_t dst =
+          (static_cast<size_t>(y) * width + static_cast<size_t>(x)) * 4;
+      std::uint8_t b = 0, g = 0, r = 0, a = 0;
+      if (cursor.info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+        const size_t offset =
+            static_cast<size_t>(y) * pitch + static_cast<size_t>(x) * 4;
+        if (offset + 3 >= cursor.shape.size()) {
+          continue;
+        }
+        b = cursor.shape[offset + 0];
+        g = cursor.shape[offset + 1];
+        r = cursor.shape[offset + 2];
+        a = cursor.shape[offset + 3];
+      } else if (cursor.info.Type ==
+                 DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+        const size_t offset =
+            static_cast<size_t>(y) * pitch + static_cast<size_t>(x) * 4;
+        if (offset + 3 >= cursor.shape.size()) {
+          continue;
+        }
+        if (cursor.shape[offset + 3] != 0) {
+          b = cursor.shape[offset + 0];
+          g = cursor.shape[offset + 1];
+          r = cursor.shape[offset + 2];
+          a = 0xFF;
+        } else {
+          // Invert is approximated as black in the client-side overlay.
+          b = g = r = 0;
+          a = 0xFF;
+        }
+      } else if (cursor.info.Type ==
+                 DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+        const std::uint8_t byte_index = static_cast<std::uint8_t>(x >> 3);
+        const std::uint8_t bit =
+            static_cast<std::uint8_t>(1u << (7 - (x & 7)));
+        const size_t and_offset =
+            static_cast<size_t>(y) * pitch + byte_index;
+        const size_t xor_offset =
+            static_cast<size_t>(height) * pitch +
+            static_cast<size_t>(y) * pitch + byte_index;
+        if (and_offset >= cursor.shape.size() ||
+            xor_offset >= cursor.shape.size()) {
+          continue;
+        }
+        const bool and_bit = (cursor.shape[and_offset] & bit) != 0;
+        const bool xor_bit = (cursor.shape[xor_offset] & bit) != 0;
+        if (and_bit && !xor_bit) {
+          continue;  // Transparent.
+        }
+        if (!and_bit && xor_bit) {
+          b = g = r = 0xFF;
+        } else {
+          // Black or inverted pixels are represented as black.
+          b = g = r = 0;
+        }
+        a = 0xFF;
+      } else {
+        continue;
+      }
+      out_bgra[dst + 0] = b;
+      out_bgra[dst + 1] = g;
+      out_bgra[dst + 2] = r;
+      out_bgra[dst + 3] = a;
+    }
+  }
+  return true;
+}
+
 // GPU BGRA/R10 -> NV12 scaling using the D3D11 video processor. Keeping the
 // conversion on the video engine avoids CPU bilinear scaling and a full BGRA
 // readback; only the NV12 result is mapped for the software/hardware encoder
@@ -826,7 +938,8 @@ class DxgiScreenCapturer final : public ScreenCapturer {
 
   ScreenCaptureResult<void> Start(const ScreenCaptureConfig& config,
                                   ScreenFrameCallback on_frame,
-                                  ScreenCaptureErrorCallback on_error) override {
+                                  ScreenCaptureErrorCallback on_error,
+                                  ScreenCursorCallback on_cursor) override {
     if (!on_frame) {
       return MakeError(ScreenCaptureErrorCode::InvalidArgument,
                        "screen frame callback must not be empty");
@@ -934,6 +1047,7 @@ class DxgiScreenCapturer final : public ScreenCapturer {
       config_ = config;
       on_frame_ = std::move(on_frame);
       on_error_ = std::move(on_error);
+      on_cursor_ = std::move(on_cursor);
       stats_ = ScreenCaptureStats{};
       stats_.configured_fps = static_cast<double>(config.max_fps);
       display_id_ = MonitorId(selected.desc.Monitor);
@@ -961,6 +1075,7 @@ class DxgiScreenCapturer final : public ScreenCapturer {
       stop_.store(false);
       on_frame_ = nullptr;
       on_error_ = nullptr;
+      on_cursor_ = nullptr;
       staging_.Reset();
       duplication_.Reset();
       context_.Reset();
@@ -1004,6 +1119,7 @@ class DxgiScreenCapturer final : public ScreenCapturer {
     ComPtr<ID3D11DeviceContext> context;
     ScreenCaptureConfig config;
     ScreenFrameCallback on_frame;
+    ScreenCursorCallback on_cursor;
     std::string display_id;
     RECT output_rect{};
     DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
@@ -1014,6 +1130,7 @@ class DxgiScreenCapturer final : public ScreenCapturer {
       context = context_;
       config = config_;
       on_frame = on_frame_;
+      on_cursor = on_cursor_;
       display_id = display_id_;
       output_rect = output_rect_;
       rotation = rotation_;
@@ -1033,6 +1150,17 @@ class DxgiScreenCapturer final : public ScreenCapturer {
     UINT staging_width = 0;
     UINT staging_height = 0;
     CursorState cursor;
+    std::vector<std::uint8_t> cursor_shape_bgra;
+    int cursor_shape_width = 0;
+    int cursor_shape_height = 0;
+    int cursor_hotspot_x = 0;
+    int cursor_hotspot_y = 0;
+    std::uint64_t cursor_shape_id = 0;
+    bool cursor_shape_changed = false;
+    bool cursor_emitted = false;
+    bool last_cursor_visible = false;
+    int last_cursor_x = 0;
+    int last_cursor_y = 0;
     std::uint64_t frame_index = 0;
     std::uint64_t last_delivery_us = 0;
     const std::uint64_t interval_us =
@@ -1198,8 +1326,67 @@ class DxgiScreenCapturer final : public ScreenCapturer {
         if (SUCCEEDED(hr)) {
           cursor.info = info;
           cursor.valid = true;
+          std::vector<std::uint8_t> rasterized;
+          int width = 0;
+          int height = 0;
+          int hotspot_x = 0;
+          int hotspot_y = 0;
+          if (RasterizeCursorShape(cursor, rasterized, width, height,
+                                   hotspot_x, hotspot_y)) {
+            const std::uint64_t id = HashCursorShape(
+                width, height, hotspot_x, hotspot_y, rasterized);
+            if (id != cursor_shape_id || !cursor_shape_changed) {
+              if (id != cursor_shape_id) {
+                cursor_shape_changed = true;
+              }
+              cursor_shape_id = id;
+              cursor_shape_bgra = std::move(rasterized);
+              cursor_shape_width = width;
+              cursor_shape_height = height;
+              cursor_hotspot_x = hotspot_x;
+              cursor_hotspot_y = hotspot_y;
+            }
+          }
         } else {
           cursor.valid = false;
+        }
+      }
+
+      // Emit cursor updates independently of video frame pacing so the
+      // controller can draw the pointer at its native update rate.
+      if (on_cursor && cursor.valid) {
+        const int display_w =
+            static_cast<int>(output_rect.right - output_rect.left);
+        const int display_h =
+            static_cast<int>(output_rect.bottom - output_rect.top);
+        const bool visible = frame_info.PointerPosition.Visible != 0;
+        const int cursor_x = frame_info.PointerPosition.Position.x;
+        const int cursor_y = frame_info.PointerPosition.Position.y;
+        const bool changed =
+            !cursor_emitted || cursor_shape_changed ||
+            visible != last_cursor_visible || cursor_x != last_cursor_x ||
+            cursor_y != last_cursor_y;
+        if (changed) {
+          ScreenCursor event;
+          event.visible = visible;
+          event.x = cursor_x;
+          event.y = cursor_y;
+          event.display_width = std::max(1, display_w);
+          event.display_height = std::max(1, display_h);
+          event.shape_id = cursor_shape_id;
+          if (cursor_shape_changed) {
+            event.width = cursor_shape_width;
+            event.height = cursor_shape_height;
+            event.hotspot_x = cursor_hotspot_x;
+            event.hotspot_y = cursor_hotspot_y;
+            event.bgra = cursor_shape_bgra;
+          }
+          on_cursor(event);
+          cursor_emitted = true;
+          cursor_shape_changed = false;
+          last_cursor_visible = visible;
+          last_cursor_x = cursor_x;
+          last_cursor_y = cursor_y;
         }
       }
 
@@ -1215,7 +1402,8 @@ class DxgiScreenCapturer final : public ScreenCapturer {
       // frame (LastPresentTime == 0, AccumulatedFrames == 0, all-zero pixels)
       // before the first real desktop frame. Only frames with an actual
       // desktop present are used as base images. Pointer-only updates are
-      // served from the cached clean NV12 frame.
+      // served from the cached clean NV12 frame when embedded cursor capture
+      // is enabled.
       const bool desktop_frame =
           frame_info.AccumulatedFrames > 0 &&
           frame_info.LastPresentTime.QuadPart != 0;
@@ -1424,6 +1612,7 @@ class DxgiScreenCapturer final : public ScreenCapturer {
   ScreenCaptureConfig config_;
   ScreenFrameCallback on_frame_;
   ScreenCaptureErrorCallback on_error_;
+  ScreenCursorCallback on_cursor_;
   ScreenCaptureStats stats_;
   std::string display_id_;
   RECT output_rect_{};

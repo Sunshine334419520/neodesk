@@ -71,3 +71,8 @@ void NeoSlintFocusWindow(slint::Window* window) {
   }
   [native makeKeyAndOrderFront:nil];
 }
+
+bool NeoSlintWindowIsActive(slint::Window* window) {
+  NSWindow* native = NeoSlintNativeWindow(window);
+  return native != nil && [native isKeyWindow];
+}

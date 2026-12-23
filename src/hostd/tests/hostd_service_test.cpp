@@ -77,7 +77,8 @@ class FakeScreenCapturer final : public ScreenCapturer {
 
   ScreenCaptureResult<void> Start(const ScreenCaptureConfig& config,
                                   ScreenFrameCallback on_frame,
-                                  ScreenCaptureErrorCallback) override {
+                                  ScreenCaptureErrorCallback,
+                                  neodesk::platform::ScreenCursorCallback) override {
     if (on_frame) {
       ScreenFrame frame;
       frame.width = 1280;
@@ -118,6 +119,7 @@ TEST(HostdServiceTest, EnableIncomingApproveRevokeFlowOverIpc) {
   service_options.socket_path = socket_path;
   service_options.token = "test-token";
   service_options.handshake_timeout = 500ms;
+  service_options.debug_local_mode = true;
   auto fake_state = std::make_shared<FakeCaptureState>();
   service_options.create_capturer =
       [fake_state]() -> ScreenCaptureResult<std::unique_ptr<ScreenCapturer>> {
@@ -190,6 +192,27 @@ TEST(HostdServiceTest, EnableIncomingApproveRevokeFlowOverIpc) {
   EXPECT_EQ(prefs_enabled->at("video").at("hardware_encoder").get<bool>(),
             true);
 
+  // Network config is validated and accepting ICE-only updates keeps the
+  // local debug hosting state intact.
+  auto network = client->Call(
+      "host.set_network_config",
+      {{"mode", "auto"},
+       {"lan_discovery", true},
+       {"signaling_url", ""},
+       {"stun_servers", {"stun:stun.example.com:3478"}},
+       {"turn_servers",
+        nlohmann::json::array({{{"url", "turn:turn.example.com:3478"},
+                                {"username", "alice"},
+                                {"credential", "secret"}}})}},
+      1000ms);
+  ASSERT_TRUE(network.has_value()) << network.error().message;
+  EXPECT_EQ(network->at("enabled").get<bool>(), false);
+  auto bad_network = client->Call(
+      "host.set_network_config", {{"signaling_url", "http://bad"}}, 1000ms);
+  ASSERT_FALSE(bad_network.has_value());
+  EXPECT_NE(bad_network.error().message.find("signaling_url"),
+            std::string::npos);
+
   // Incoming request while disabled is rejected.
   auto rejected = client->Call("host.debug_incoming_request",
                                nlohmann::json::object(), 1000ms);
@@ -206,6 +229,21 @@ TEST(HostdServiceTest, EnableIncomingApproveRevokeFlowOverIpc) {
   EXPECT_EQ(enabled->at("capture").at("captured_frames").get<std::uint64_t>(),
             1u);
   EXPECT_TRUE(fake_state->running.load());
+  EXPECT_EQ(fake_state->stop_calls.load(), 0);
+
+  // ICE-only updates while local hosting is active do not tear down capture.
+  auto network_live = client->Call(
+      "host.set_network_config",
+      {{"mode", "auto"},
+       {"lan_discovery", true},
+       {"signaling_url", ""},
+       {"stun_servers", {"stun:stun2.example.com:3478"}},
+       {"turn_servers", nlohmann::json::array()}},
+      1000ms);
+  ASSERT_TRUE(network_live.has_value()) << network_live.error().message;
+  EXPECT_EQ(network_live->at("enabled").get<bool>(), true);
+  EXPECT_EQ(network_live->at("capture").at("state").get<std::string>(),
+            "running");
   EXPECT_EQ(fake_state->stop_calls.load(), 0);
 
   auto pending = client->Call("host.debug_incoming_request",
@@ -269,6 +307,56 @@ TEST(HostdServiceTest, EnableIncomingApproveRevokeFlowOverIpc) {
     std::lock_guard<std::mutex> lock(event_mutex);
     return state_events >= 6;
   }));
+
+  client->Stop();
+  service->Stop();
+  std::filesystem::remove(socket_path);
+}
+
+TEST(HostdServiceTest, GeneratesPairingCodeWithoutSignaling) {
+  const std::string socket_path = TempSocketPath("no-signaling");
+  std::filesystem::remove(socket_path);
+  HostdService::Options service_options;
+  service_options.socket_path = socket_path;
+  service_options.token = "test-token";
+  service_options.handshake_timeout = 500ms;
+  // No server_url and debug_local_mode disabled: normal HostSession path.
+  auto service_result = HostdService::Create(service_options);
+  ASSERT_TRUE(service_result.has_value()) << service_result.error().message;
+  auto service = std::move(*service_result);
+  service->Start();
+
+  IpcClient::Options client_options;
+  client_options.socket_path = socket_path;
+  client_options.handshake.client_name = "neodesk-ui";
+  client_options.handshake.pid = TestProcessId();
+  client_options.handshake.token = "test-token";
+  client_options.handshake.timeout = 500ms;
+  client_options.reconnect.enabled = true;
+  client_options.reconnect.initial_delay = 20ms;
+  auto client_result = IpcClient::Create(std::move(client_options));
+  ASSERT_TRUE(client_result.has_value()) << client_result.error().message;
+  auto client = std::move(*client_result);
+  client->Start();
+  ASSERT_TRUE(WaitUntil([&] { return client->IsConnected(); }));
+
+  const auto start = std::chrono::steady_clock::now();
+  auto enabled = client->Call("host.set_enabled", {{"enabled", true}}, 3000ms);
+  ASSERT_TRUE(enabled.has_value()) << enabled.error().message;
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+  EXPECT_LT(elapsed.count(), 1000);
+  EXPECT_EQ(enabled->at("enabled").get<bool>(), true);
+  EXPECT_EQ(enabled->at("pairing_code").get<std::string>().size(), 6u);
+  EXPECT_EQ(enabled->at("session_state").get<std::string>(), "pairing");
+  EXPECT_EQ(enabled->at("signaling_state").get<std::string>(), "disabled");
+  EXPECT_EQ(enabled->at("error").get<std::string>(), "");
+
+  auto disabled = client->Call("host.set_enabled", {{"enabled", false}},
+                               3000ms);
+  ASSERT_TRUE(disabled.has_value()) << disabled.error().message;
+  EXPECT_EQ(disabled->at("enabled").get<bool>(), false);
+  EXPECT_EQ(disabled->at("pairing_code").get<std::string>(), "");
 
   client->Stop();
   service->Stop();

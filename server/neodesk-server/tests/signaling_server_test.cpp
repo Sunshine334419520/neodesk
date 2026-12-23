@@ -46,6 +46,22 @@ TEST(SignalingServerTest, PairingJoinRelayAndPresence) {
   EXPECT_EQ(created->pairing_code.size(), 6u);
   EXPECT_FALSE(created->host_token.empty());
 
+  // Host-supplied pairing codes are registered verbatim; conflicts and
+  // malformed codes are rejected.
+  auto custom = control.CreateSession("host-2", "Host Two", {"view", "control"},
+                                      std::chrono::milliseconds{5000},
+                                      "ABC234");
+  ASSERT_TRUE(custom.has_value()) << custom.error().message;
+  EXPECT_EQ(custom->pairing_code, "ABC234");
+  auto conflict = control.CreateSession("host-3", "Host Three", {"view", "control"},
+                                        std::chrono::milliseconds{5000},
+                                        "ABC234");
+  ASSERT_FALSE(conflict.has_value());
+  auto invalid =
+      control.CreateSession("host-4", "Host Four", {"view", "control"},
+                            std::chrono::milliseconds{5000}, "IIIIII");
+  ASSERT_FALSE(invalid.has_value());
+
   auto joined = control.JoinSession(created->pairing_code, "controller-1",
                                     "Alice");
   ASSERT_TRUE(joined.has_value()) << joined.error().message;

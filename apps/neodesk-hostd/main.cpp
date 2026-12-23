@@ -6,10 +6,13 @@
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #include "platform/windows/win_util.h"
 #endif
+#include "config/config.h"
 #include "hostd/hostd_service.h"
 #include "ipc/endpoint_paths.h"
 #include "observability/logging.h"
@@ -23,7 +26,8 @@ void OnSignal(int) { g_stop_requested.store(true); }
 void PrintUsage() {
   std::fprintf(stderr,
                "Usage: neodesk-hostd [--socket PATH] [--token-file PATH] "
-               "[--server-url ws://HOST:PORT] [--host-id ID] [--host-name NAME]\n");
+               "[--config PATH] [--server-url ws://HOST:PORT] "
+               "[--host-id ID] [--host-name NAME]\n");
 }
 
 }  // namespace
@@ -40,6 +44,7 @@ int main(int argc, char** argv) {
   auto paths = neodesk::ipc::DefaultIpcPaths();
   std::string socket_path = paths.socket_path;
   std::string token_path = paths.token_path;
+  std::string config_path = neodesk::config::DefaultConfigPath();
   std::string server_url;
   std::string host_id = "host";
   std::string host_name = "NeoDesk Host";
@@ -49,6 +54,8 @@ int main(int argc, char** argv) {
       socket_path = argv[++i];
     } else if (std::strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) {
       token_path = argv[++i];
+    } else if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+      config_path = argv[++i];
     } else if (std::strcmp(argv[i], "--server-url") == 0 && i + 1 < argc) {
       server_url = argv[++i];
     } else if (std::strcmp(argv[i], "--host-id") == 0 && i + 1 < argc) {
@@ -89,10 +96,25 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  neodesk::config::AppConfig config;
+  auto loaded_config = neodesk::config::LoadConfig(config_path);
+  if (loaded_config) {
+    config = *loaded_config;
+  } else {
+    std::fprintf(stderr, "neodesk-hostd: ignoring config %s: %s\n",
+                 config_path.c_str(), loaded_config.error().message.c_str());
+  }
+  if (server_url.empty()) {
+    server_url = config.network.signaling_url;
+  }
+  std::vector<neodesk::config::IceServer> ice_servers =
+      neodesk::config::BuildIceServers(config.network);
+
   neodesk::hostd::HostdService::Options options;
   options.socket_path = socket_path;
   options.token = *token;
   options.server_url = server_url;
+  options.ice_servers = std::move(ice_servers);
   options.host_id = host_id;
   options.host_name = host_name;
   auto service_result = neodesk::hostd::HostdService::Create(options);
@@ -107,9 +129,10 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, OnSignal);
   std::signal(SIGTERM, OnSignal);
 
-  std::printf("neodesk-hostd: listening on %s (server=%s)\n",
+  std::printf("neodesk-hostd: listening on %s (signaling=%s, config=%s)\n",
               socket_path.c_str(),
-              server_url.empty() ? "local-debug" : server_url.c_str());
+              server_url.empty() ? "disabled" : server_url.c_str(),
+              config_path.c_str());
   std::fflush(stdout);
   while (!g_stop_requested.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));

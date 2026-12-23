@@ -54,7 +54,9 @@ bool ValidButton(MouseButton button) {
 class MacInputInjector final : public InputInjector {
  public:
   MacInputInjector()
-      : bounds_(CGDisplayBounds(CGMainDisplayID())) {}
+      : bounds_(CGDisplayBounds(CGMainDisplayID())) {
+    last_point_ = CGPointMake(CGRectGetMidX(bounds_), CGRectGetMidY(bounds_));
+  }
 
   InputResult<void> InjectMouseMove(std::uint16_t normalized_x,
                               std::uint16_t normalized_y,
@@ -147,6 +149,101 @@ class MacInputInjector final : public InputInjector {
     return {};
   }
 
+  InputResult<void> InjectMouseMoveRelative(std::int32_t delta_x,
+                                            std::int32_t delta_y,
+                                            std::uint8_t modifiers,
+                                            std::uint8_t buttons) override {
+    (void)buttons;
+    if (!HasInputInjectionPermission()) {
+      return MakeError(InputErrorCode::PermissionDenied,
+                       "Accessibility permission is required for input injection");
+    }
+    if (delta_x == 0 && delta_y == 0) {
+      return {};
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    CGPoint current = CurrentCursorPointLocked();
+    current.x = std::clamp(current.x + static_cast<double>(delta_x),
+                           bounds_.origin.x,
+                           bounds_.origin.x + bounds_.size.width);
+    current.y = std::clamp(current.y + static_cast<double>(delta_y),
+                           bounds_.origin.y,
+                           bounds_.origin.y + bounds_.size.height);
+    last_point_ = current;
+    PostMouseLocked(kCGEventMouseMoved, current, kCGMouseButtonLeft,
+                    ToEventFlags(modifiers), 0);
+    return {};
+  }
+
+  InputResult<void> InjectMouseButtonRelative(bool down, MouseButton button,
+                                              std::uint8_t modifiers,
+                                              std::uint8_t buttons) override {
+    if (!ValidButton(button)) {
+      return MakeError(InputErrorCode::InvalidArgument, "invalid mouse button");
+    }
+    if (!HasInputInjectionPermission()) {
+      return MakeError(InputErrorCode::PermissionDenied,
+                       "Accessibility permission is required for input injection");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const CGPoint point = CurrentCursorPointLocked();
+    last_point_ = point;
+    const std::uint32_t button_number = static_cast<std::uint32_t>(button) - 1;
+    CGMouseButton cg_button = kCGMouseButtonLeft;
+    CGEventType type = kCGEventLeftMouseDown;
+    switch (button) {
+      case MouseButton::Left:
+        cg_button = kCGMouseButtonLeft;
+        type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+        break;
+      case MouseButton::Right:
+        cg_button = kCGMouseButtonRight;
+        type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+        break;
+      case MouseButton::Middle:
+        cg_button = kCGMouseButtonCenter;
+        type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+        break;
+      case MouseButton::Back:
+      case MouseButton::Forward:
+        cg_button = static_cast<CGMouseButton>(button_number);
+        type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+        break;
+    }
+    PostMouseLocked(type, point, cg_button, ToEventFlags(modifiers),
+                    button_number);
+    const std::uint8_t bit = 1u << button_number;
+    if (down) {
+      pressed_buttons_ |= bit;
+    } else {
+      pressed_buttons_ &= static_cast<std::uint8_t>(~bit);
+    }
+    (void)buttons;
+    return {};
+  }
+
+  InputResult<void> InjectMouseWheelRelative(std::int32_t delta_x,
+                                             std::int32_t delta_y,
+                                             std::uint8_t modifiers,
+                                             std::uint8_t buttons) override {
+    (void)buttons;
+    if (!HasInputInjectionPermission()) {
+      return MakeError(InputErrorCode::PermissionDenied,
+                       "Accessibility permission is required for input injection");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    CGEventRef event =
+        CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 2,
+                                      delta_y, delta_x);
+    if (!event) {
+      return MakeError(InputErrorCode::Failed, "failed to create wheel event");
+    }
+    CGEventSetFlags(event, ToEventFlags(modifiers));
+    CGEventPost(kCGHIDEventTap, event);
+    CFRelease(event);
+    return {};
+  }
+
   InputResult<void> InjectKey(bool down, std::uint32_t hid_usage,
                         std::uint32_t text_codepoint,
                         std::uint8_t modifiers) override {
@@ -217,6 +314,16 @@ class MacInputInjector final : public InputInjector {
     const double fy = static_cast<double>(normalized_y) / 65535.0;
     return CGPointMake(bounds_.origin.x + fx * bounds_.size.width,
                        bounds_.origin.y + fy * bounds_.size.height);
+  }
+
+  CGPoint CurrentCursorPointLocked() const {
+    CGEventRef event = CGEventCreate(nullptr);
+    if (!event) {
+      return last_point_;
+    }
+    const CGPoint point = CGEventGetLocation(event);
+    CFRelease(event);
+    return point;
   }
 
   void PostMouseLocked(CGEventType type, CGPoint point, CGMouseButton button,
@@ -323,6 +430,7 @@ class MacInputCapture final : public InputCapture {
   }
 
   void Stop() override {
+    SetRelativeMode(false);
     if (monitor_ != nil) {
       [NSEvent removeMonitor:monitor_];
       monitor_ = nil;
@@ -333,6 +441,13 @@ class MacInputCapture final : public InputCapture {
 
   void SetEnabled(bool enabled) override { enabled_.store(enabled); }
   bool IsEnabled() const override { return enabled_.load(); }
+  void SetRelativeMode(bool enabled) override {
+    if (relative_mode_ == enabled) {
+      return;
+    }
+    relative_mode_ = enabled;
+    CGAssociateMouseAndMouseCursorPosition(enabled ? false : true);
+  }
   void SetTargetWindow(void* native_window_view) override {
     NSView* view = native_window_view
                        ? (__bridge NSView*)native_window_view
@@ -374,6 +489,14 @@ class MacInputCapture final : public InputCapture {
       captured.window_y = std::max(0.0, std::min(static_cast<double>(bounds.size.height), y_top));
       captured.window_width = bounds.size.width;
       captured.window_height = bounds.size.height;
+      if (event.type == NSEventTypeMouseMoved ||
+          event.type == NSEventTypeLeftMouseDragged ||
+          event.type == NSEventTypeRightMouseDragged ||
+          event.type == NSEventTypeOtherMouseDragged) {
+        captured.delta_x = event.deltaX;
+        // NSEvent deltaY is positive when moving up; protocol uses y-down.
+        captured.delta_y = -event.deltaY;
+      }
       const NSEventModifierFlags flags =
           event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
       captured.modifiers = ToModifiers(flags);
@@ -525,6 +648,7 @@ class MacInputCapture final : public InputCapture {
   id monitor_ = nil;
   __weak NSWindow* target_window_ = nil;
   std::atomic<bool> enabled_{false};
+  bool relative_mode_ = false;
   Callback callback_;
   std::uint8_t buttons_ = 0;
 };

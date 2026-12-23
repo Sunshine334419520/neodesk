@@ -103,9 +103,28 @@ struct ScreenCaptureStats {
   double configured_fps = 0.0;
 };
 
+// Independent cursor update emitted by capturers that can report the pointer
+// separately from the desktop image (Windows DXGI). Coordinates are in
+// display-local pixels matching the oriented display; bgra is populated only
+// when the shape changes (or on the first report).
+struct ScreenCursor {
+  bool visible = false;
+  int x = 0;
+  int y = 0;
+  int display_width = 0;
+  int display_height = 0;
+  std::uint64_t shape_id = 0;
+  int width = 0;
+  int height = 0;
+  int hotspot_x = 0;
+  int hotspot_y = 0;
+  std::vector<std::uint8_t> bgra;  // width * height * 4, straight alpha
+};
+
 using ScreenFrameCallback = std::function<void(const ScreenFrame& frame)>;
 using ScreenCaptureErrorCallback =
     std::function<void(const ScreenCaptureError& error)>;
+using ScreenCursorCallback = std::function<void(const ScreenCursor& cursor)>;
 
 // Enumerates capturable displays without requiring Screen Recording permission.
 ScreenCaptureResult<std::vector<DisplayInfo>> ListDisplays();
@@ -124,7 +143,8 @@ class ScreenCapturer {
 
   virtual ScreenCaptureResult<void> Start(
       const ScreenCaptureConfig& config, ScreenFrameCallback on_frame,
-      ScreenCaptureErrorCallback on_error = {}) = 0;
+      ScreenCaptureErrorCallback on_error = {},
+      ScreenCursorCallback on_cursor = {}) = 0;
   virtual void Stop() = 0;
   virtual bool IsRunning() const = 0;
   virtual ScreenCaptureConfig Config() const = 0;

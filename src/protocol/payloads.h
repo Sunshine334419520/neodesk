@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -28,6 +30,9 @@ inline constexpr std::string_view kTypeLeaseRelease = "control.lease.release";
 inline constexpr std::string_view kTypeLeaseRevoke = "control.lease.revoke";
 inline constexpr std::string_view kTypeLeaseState = "control.lease.state";
 inline constexpr std::string_view kTypeVideoConfig = "control.video.config";
+inline constexpr std::string_view kTypeCursorMode = "control.cursor.mode";
+inline constexpr std::string_view kTypeCursorShape = "control.cursor.shape";
+inline constexpr std::string_view kTypeCursorState = "control.cursor.state";
 
 struct SignalSdpPayload {
   std::string sdp;
@@ -92,6 +97,36 @@ struct VideoConfigPayload {
   std::string mode = "auto";
 };
 
+struct CursorModePayload {
+  // "embedded": cursor is already part of the video frame.
+  // "separate": cursor shape/state are sent as independent messages.
+  std::string mode = "embedded";
+};
+
+struct CursorShapePayload {
+  std::uint64_t id = 0;
+  int width = 0;
+  int height = 0;
+  int hotspot_x = 0;
+  int hotspot_y = 0;
+  // BGRA8 straight-alpha bitmap, width * height * 4 bytes.
+  std::vector<std::uint8_t> bgra;
+};
+
+struct CursorStatePayload {
+  // x/y are the top-left of the cursor bitmap in display-local pixels.
+  bool visible = false;
+  int x = 0;
+  int y = 0;
+  int display_width = 0;
+  int display_height = 0;
+  std::uint64_t shape_id = 0;
+};
+
+// Base64 helpers shared by cursor shape payloads and tests.
+std::string EncodeBase64(std::span<const std::uint8_t> data);
+Result<std::vector<std::uint8_t>> DecodeBase64(std::string_view text);
+
 nlohmann::json ToJson(const SignalSdpPayload& payload);
 Result<SignalSdpPayload> ParseSignalSdpPayload(const nlohmann::json& json);
 
@@ -128,5 +163,14 @@ Result<LeaseRevokePayload> ParseLeaseRevokePayload(const nlohmann::json& json);
 
 nlohmann::json ToJson(const VideoConfigPayload& payload);
 Result<VideoConfigPayload> ParseVideoConfigPayload(const nlohmann::json& json);
+
+nlohmann::json ToJson(const CursorModePayload& payload);
+Result<CursorModePayload> ParseCursorModePayload(const nlohmann::json& json);
+
+nlohmann::json ToJson(const CursorShapePayload& payload);
+Result<CursorShapePayload> ParseCursorShapePayload(const nlohmann::json& json);
+
+nlohmann::json ToJson(const CursorStatePayload& payload);
+Result<CursorStatePayload> ParseCursorStatePayload(const nlohmann::json& json);
 
 }  // namespace neodesk::protocol

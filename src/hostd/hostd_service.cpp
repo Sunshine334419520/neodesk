@@ -25,6 +25,8 @@ constexpr std::string_view kMethodDiagnosticsSnapshot =
     "host.diagnostics.snapshot";
 constexpr std::string_view kMethodSetVideoPreferences =
     "host.set_video_preferences";
+constexpr std::string_view kMethodSetNetworkConfig =
+    "host.set_network_config";
 constexpr std::string_view kEventStateChanged = "host.state_changed";
 
 std::string_view LeaseStateName(ControlLeaseState state) {
@@ -85,7 +87,8 @@ ipc::Result<std::unique_ptr<HostdService>> HostdService::Create(
   return service;
 }
 
-HostdService::HostdService(Options options) : options_(std::move(options)) {}
+HostdService::HostdService(Options options)
+    : options_(std::move(options)), ice_servers_(options_.ice_servers) {}
 
 HostdService::~HostdService() { Stop(); }
 
@@ -129,6 +132,11 @@ void HostdService::RegisterHandlers() {
       std::string(kMethodSetVideoPreferences),
       [this](const nlohmann::json& params) {
         return HandleSetVideoPreferences(params);
+      });
+  server_->RegisterMethod(
+      std::string(kMethodSetNetworkConfig),
+      [this](const nlohmann::json& params) {
+        return HandleSetNetworkConfig(params);
       });
   server_->SetClientConnectedHandler(
       [this](std::shared_ptr<ipc::RpcPeer> peer) {
@@ -322,7 +330,7 @@ ipc::JsonResult HostdService::HandleSetEnabled(const nlohmann::json& params) {
   }
   const bool enabled = params["enabled"].get<bool>();
 
-  if (!options_.server_url.empty()) {
+  if (!options_.debug_local_mode) {
 #if NEODESK_HOSTD_HAVE_RTC
     if (enabled) {
       {
@@ -338,6 +346,7 @@ ipc::JsonResult HostdService::HandleSetEnabled(const nlohmann::json& params) {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         session_options.hardware_encoder = hardware_encoder_;
+        session_options.ice_servers = ice_servers_;
       }
       session_options.create_capturer = options_.create_capturer;
       session_options.create_injector = options_.create_injector;
@@ -382,6 +391,10 @@ ipc::JsonResult HostdService::HandleSetEnabled(const nlohmann::json& params) {
 #endif
   }
 
+  if (!options_.debug_local_mode) {
+    return ipc::Error{ipc::ErrorCode::RemoteError,
+                      "invalid_state: real host mode is unavailable"};
+  }
   nlohmann::json state;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -403,9 +416,10 @@ ipc::JsonResult HostdService::HandleSetEnabled(const nlohmann::json& params) {
 
 ipc::JsonResult HostdService::HandleIncomingRequest(
     const nlohmann::json& params) {
-  if (!options_.server_url.empty()) {
+  if (!options_.debug_local_mode) {
     return ipc::Error{ipc::ErrorCode::RemoteError,
-                      "invalid_state: debug incoming request is disabled in real host mode"};
+                      "invalid_state: debug incoming request requires "
+                      "debug_local_mode"};
   }
   std::string requester = "controller-1";
   if (params.is_object() && params.contains("requester")) {
@@ -697,6 +711,89 @@ ipc::JsonResult HostdService::HandleSetVideoPreferences(
 #if NEODESK_HOSTD_HAVE_RTC
   if (real_session) {
     real_session->SetHardwareEncoder(hardware_encoder);
+  }
+#endif
+  nlohmann::json state;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state = BuildStateLocked(std::chrono::steady_clock::now());
+  }
+  BroadcastState(state);
+  return state;
+}
+
+ipc::JsonResult HostdService::HandleSetNetworkConfig(
+    const nlohmann::json& params) {
+  if (!params.is_object()) {
+    return ipc::Error{ipc::ErrorCode::InvalidArgument,
+                      "params must be an object"};
+  }
+  nlohmann::json root = {
+      {"schema_version", config::AppConfig::kCurrentSchemaVersion},
+      {"network", params}};
+  auto parsed = config::ParseConfig(root.dump());
+  if (!parsed) {
+    return ipc::Error{ipc::ErrorCode::InvalidArgument, parsed.error().message};
+  }
+  const std::string new_server_url = parsed->network.signaling_url;
+  std::vector<config::IceServer> new_ice =
+      config::BuildIceServers(parsed->network);
+
+  bool changed = false;
+  bool was_enabled = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    changed = options_.server_url != new_server_url ||
+              ice_servers_ != new_ice;
+    was_enabled = enabled_;
+  }
+  if (!changed) {
+    return State();
+  }
+
+  if (options_.debug_local_mode) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      options_.server_url = new_server_url;
+      ice_servers_ = std::move(new_ice);
+    }
+    nlohmann::json state;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state = BuildStateLocked(std::chrono::steady_clock::now());
+    }
+    BroadcastState(state);
+    return state;
+  }
+
+#if NEODESK_HOSTD_HAVE_RTC
+  if (was_enabled) {
+    std::shared_ptr<HostSession> old_session;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      old_session = real_session_;
+      real_session_.reset();
+      enabled_ = false;
+    }
+    if (old_session) {
+      old_session->Stop();
+    }
+  }
+#endif
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    options_.server_url = new_server_url;
+    ice_servers_ = std::move(new_ice);
+  }
+
+#if NEODESK_HOSTD_HAVE_RTC
+  if (was_enabled) {
+    return HandleSetEnabled(nlohmann::json{{"enabled", true}});
+  }
+#else
+  if (was_enabled) {
+    return ipc::Error{ipc::ErrorCode::NotImplemented,
+                      "real host mode requires NeoRtc (NEODESK_BUILD_NEORTC=ON)"};
   }
 #endif
   nlohmann::json state;

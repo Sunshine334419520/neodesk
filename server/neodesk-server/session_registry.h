@@ -37,9 +37,12 @@ class SessionRegistry {
   explicit SessionRegistry(
       std::chrono::milliseconds session_ttl = std::chrono::milliseconds{600000});
 
+  // Optional pairing_code lets the Host own code generation. When empty the
+  // registry generates one for backwards compatibility.
   Result<SessionCreated> CreateSession(
       const std::string& host_id, const std::string& host_name,
-      const std::vector<std::string>& capabilities);
+      const std::vector<std::string>& capabilities,
+      const std::string& pairing_code = "");
   Result<SessionJoined> JoinByCode(const std::string& pairing_code,
                                    const std::string& participant_id,
                                    const std::string& display_name);
