@@ -15,5 +15,5 @@
 当前补丁（均为 Windows 构建工具链兼容性，不改变 WebRTC 运行时行为）：
 
 - `0001-win-sdk-version-env.patch`：允许通过 `NEORT_WINDOWS_SDK_VERSION` 选择已安装的 Windows SDK（`bootstrap_webrtc.py` 自动探测最高已安装版本），避免开发机 SDK 版本与固定 WebRTC 期望不一致。
-- `0002-win-ntddi-version.patch`：`NTDDI_VERSION` 使用 `NTDDI_WIN11_GE`，兼容 Windows 11 SDK 10.0.26100（该 SDK 未定义 `NTDDI_WIN11_BR`）。
+- `0002-win-ntddi-version.patch`：`NTDDI_VERSION` 使用 `NTDDI_WIN10_NI` 作为基线，兼容 Windows SDK 10.0.22621 及更新版本（10.0.22621 只定义到 `NTDDI_WIN10_NI`；26100/28000 也仍定义该宏）。
 - `0003-win-dynamic-crt.patch`：Windows 桌面目标使用动态 CRT（`/MD`），与 NeoDesk App 和 Slint 预编译运行库的 MSVCP140/VCRUNTIME140 保持一致，避免同一进程链接两套 CRT。
