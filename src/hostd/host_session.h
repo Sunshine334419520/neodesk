@@ -21,6 +21,9 @@ struct HostSessionOptions {
   std::string host_name = "NeoDesk Host";
   // Prefer Media Foundation/VideoToolbox H.264 encoding for new peers.
   bool hardware_encoder = true;
+  // When false (default), possession of the pairing code authorizes control
+  // requests immediately; when true the Host UI must approve each request.
+  bool require_control_approval = false;
   // STUN/TURN servers from the persisted network configuration.
   std::vector<config::IceServer> ice_servers;
   std::function<platform::ScreenCaptureResult<
@@ -56,6 +59,7 @@ class HostSession {
 
   // Applies to sessions created for new peers.
   void SetHardwareEncoder(bool enabled);
+  void SetRequireControlApproval(bool enabled);
 
   // Real-mode state fields (merged into HostdService state snapshot).
   nlohmann::json Snapshot() const;

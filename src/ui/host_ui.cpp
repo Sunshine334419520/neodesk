@@ -256,6 +256,16 @@ void ApplySettingsJson(SettingsWindow& window, const nlohmann::json& state) {
   window.set_input_state(slint::SharedString(input_state));
   window.set_screen_permission_granted(screen_granted);
   window.set_input_permission_granted(input_granted);
+  std::string diag_device = state.value("host_name", "");
+  const std::string diag_host_id = state.value("host_id", "");
+  if (!diag_host_id.empty()) {
+    if (!diag_device.empty()) {
+      diag_device += " · ";
+    }
+    diag_device += diag_host_id;
+  }
+  window.set_diag_device(
+      slint::SharedString(diag_device.empty() ? "—" : diag_device));
   window.set_diag_session_state(slint::SharedString(session_state));
   window.set_diag_session_id(
       slint::SharedString(session_id.empty() ? "—" : session_id));
@@ -1094,6 +1104,8 @@ struct HostUi::Impl {
     settings_ui->window->set_capture_permission_granted(
         platform::HasInputCapturePermission());
     settings_ui->window->set_hardware_decoder(hardware_decoder_);
+    settings_ui->window->set_require_control_approval(
+        config_.control.require_approval);
   }
 
   void ConfigureSettingsWindowIfNeeded() {
@@ -1432,6 +1444,36 @@ struct HostUi::Impl {
         });
   }
 
+  void SetRequireControlApproval(bool enabled) {
+    config::AppConfig next = config_;
+    next.control.require_approval = enabled;
+    auto saved = config::SaveConfig(config_path_, next);
+    if (!saved) {
+      observability::Warn("ui", "config.save_failed",
+                          "Failed to save control approval setting",
+                          {{"error", saved.error().message}});
+      window->set_error_message(
+          slint::SharedString("Failed to save settings: " +
+                              saved.error().message));
+      if (settings_ui) {
+        settings_ui->window->set_network_status(
+            slint::SharedString("Save failed: " + saved.error().message));
+        settings_ui->window->set_network_status_error(true);
+      }
+      return;
+    }
+    config_ = next;
+    if (settings_ui) {
+      settings_ui->window->set_require_control_approval(enabled);
+    }
+    observability::Info("ui", "config.saved",
+                        "Control approval setting saved",
+                        {{"config_path", config_path_},
+                         {"require_approval", enabled}});
+    CallAsync("host.set_control_approval",
+              nlohmann::json{{"require_approval", enabled}});
+  }
+
   void OpenSettings() {
     if (!settings_ui) {
       auto sw = SettingsWindow::create();
@@ -1461,6 +1503,9 @@ struct HostUi::Impl {
         UpdateSettingsState();
       });
       sw->on_save_network_settings([this]() { SaveNetworkSettings(); });
+      sw->on_set_require_control_approval([this](bool enabled) {
+        SetRequireControlApproval(enabled);
+      });
       settings_ui = std::make_unique<SettingsUi>(sw);
       settings_ui->window->show();
     } else {

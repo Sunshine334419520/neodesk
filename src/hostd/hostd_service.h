@@ -44,6 +44,7 @@ class HostdService {
     bool debug_local_mode = false;
     std::string host_id = "host";
     std::string host_name = "NeoDesk Host";
+    bool require_control_approval = false;
     // Overridable for tests; defaults to platform implementations.
     std::function<platform::ScreenCaptureResult<
         std::unique_ptr<platform::ScreenCapturer>>()>
@@ -87,6 +88,7 @@ class HostdService {
   ipc::JsonResult HandleDiagnosticsSnapshot(const nlohmann::json& params);
   ipc::JsonResult HandleSetVideoPreferences(const nlohmann::json& params);
   ipc::JsonResult HandleSetNetworkConfig(const nlohmann::json& params);
+  ipc::JsonResult HandleSetControlApproval(const nlohmann::json& params);
   void OnHostSessionChanged();
 
   Options options_;
@@ -94,6 +96,7 @@ class HostdService {
   std::mutex mutex_;
   bool enabled_ = false;
   bool hardware_encoder_ = true;
+  bool require_control_approval_ = false;
   std::vector<config::IceServer> ice_servers_;
   std::unique_ptr<core::SessionDomain> session_;
   std::uint64_t next_session_number_ = 1;

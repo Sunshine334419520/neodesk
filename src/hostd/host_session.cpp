@@ -216,7 +216,8 @@ struct HostSession::Impl {
 
   explicit Impl(HostSessionOptions input_options)
       : options(std::move(input_options)),
-        hardware_encoder_(options.hardware_encoder) {}
+        hardware_encoder_(options.hardware_encoder),
+        require_control_approval_(options.require_control_approval) {}
 
   ~Impl() {
     timer_stop_.store(true);
@@ -769,6 +770,9 @@ struct HostSession::Impl {
         {"can_send_input", false},
         {"error", error},
         {"input_state", input_state},
+        {"host_id", options.host_id},
+        {"host_name", options.host_name},
+        {"require_control_approval", require_control_approval_},
     };
     if (domain) {
       const auto now = std::chrono::steady_clock::now();
@@ -1495,11 +1499,26 @@ struct HostSession::Impl {
           notify = true;
           request_host_permissions = true;
           metrics_->IncrementCounter("lease.requests");
-          lease_pending_since_ = now;
-          observability::Info("hostd", "lease.requested",
-                              "Control requested",
-                              {{"requester", peer_id},
-                               {"session_id", session_id}});
+          if (!require_control_approval_) {
+            // Possession of the pairing code authorizes control unless the
+            // host enabled manual approval in Settings.
+            auto approved = domain->ApproveControlRequest(now);
+            if (approved) {
+              SendLeaseGrantLocked(peer_id, domain->Lease());
+              metrics_->IncrementCounter("lease.grants");
+              lease_granted_since_ = now;
+              observability::Info("hostd", "lease.granted",
+                                  "Control granted by pairing code",
+                                  {{"holder", peer_id},
+                                   {"session_id", session_id}});
+            }
+          } else {
+            lease_pending_since_ = now;
+            observability::Info("hostd", "lease.requested",
+                                "Control requested",
+                                {{"requester", peer_id},
+                                 {"session_id", session_id}});
+          }
         } else {
           const auto lease = domain->Lease();
           if (lease.state != core::ControlLeaseState::Idle) {
@@ -1732,6 +1751,21 @@ struct HostSession::Impl {
       observability::Info("hostd", "video.hardware_encoder",
                           "Hardware encoder preference updated",
                           {{"enabled", enabled}});
+      Notify();
+    }
+  }
+
+  void SetRequireControlApproval(bool enabled) {
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      changed = require_control_approval_ != enabled;
+      require_control_approval_ = enabled;
+    }
+    if (changed) {
+      observability::Info("hostd", "control.approval",
+                          "Control approval requirement updated",
+                          {{"required", enabled}});
       Notify();
     }
   }
@@ -2085,6 +2119,7 @@ struct HostSession::Impl {
   mutable std::mutex mutex;
   bool running = false;
   bool hardware_encoder_ = true;
+  bool require_control_approval_ = false;
   std::string session_id;
   std::string pairing_code;
   std::string host_token;
@@ -2158,6 +2193,10 @@ void HostSession::SetDiagnosticsEnabled(bool enabled) {
 
 void HostSession::SetHardwareEncoder(bool enabled) {
   impl_->SetHardwareEncoder(enabled);
+}
+
+void HostSession::SetRequireControlApproval(bool enabled) {
+  impl_->SetRequireControlApproval(enabled);
 }
 
 nlohmann::json HostSession::DiagnosticsSnapshot() const {

@@ -528,19 +528,19 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
   // participants can join the same session.
   EXPECT_EQ(status().value("pairing_code", ""), pairing_code);
   EXPECT_EQ(status().value("participants", 0), 1);
+  EXPECT_EQ(status().value("host_id", ""), "host-1");
+  EXPECT_EQ(status().value("host_name", ""), "Test Host");
 
+  EXPECT_EQ(status().value("require_control_approval", true), false);
   ASSERT_TRUE(controller->RequestControl().has_value());
+  // Possession of the pairing code grants control without manual approval by
+  // default.
   ASSERT_TRUE(WaitUntil([&] {
-    return status().value("lease_state", "") == "pending";
+    return status().value("lease_state", "") == "granted";
   }, 3000ms))
       << status().dump();
-
-  auto approved =
-      client->Call("host.session.approve", nlohmann::json::object(), 3000ms);
-  ASSERT_TRUE(approved.has_value()) << approved.error().message;
-  EXPECT_EQ(approved->at("lease_state").get<std::string>(), "granted");
-  EXPECT_EQ(approved->at("can_send_input").get<bool>(), true);
-
+  EXPECT_EQ(status().value("lease_holder", ""), "controller-1");
+  EXPECT_EQ(status().value("can_send_input", false), true);
   ASSERT_TRUE(WaitUntil([&] {
     return controller->Snapshot().value("control_state", "") == "granted";
   }, 3000ms))
@@ -673,8 +673,12 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
     return status().value("lease_state", "") == "idle";
   }, 3000ms));
 
-  // Control arbitration: the second controller can now request and receive
-  // control, and its input reaches the same injector.
+  // Turning on manual approval makes the second controller wait for the
+  // Host before control is granted.
+  auto approval = client->Call("host.set_control_approval",
+                               {{"require_approval", true}}, 3000ms);
+  ASSERT_TRUE(approval.has_value()) << approval.error().message;
+  EXPECT_EQ(approval->at("require_control_approval").get<bool>(), true);
   ASSERT_TRUE(controller2->RequestControl().has_value());
   ASSERT_TRUE(WaitUntil([&] {
     return status().value("lease_state", "") == "pending" &&

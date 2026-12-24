@@ -14,6 +14,7 @@
 #endif
 #include "config/config.h"
 #include "hostd/hostd_service.h"
+#include "hostd/identity.h"
 #include "ipc/endpoint_paths.h"
 #include "observability/logging.h"
 
@@ -26,7 +27,8 @@ void OnSignal(int) { g_stop_requested.store(true); }
 void PrintUsage() {
   std::fprintf(stderr,
                "Usage: neodesk-hostd [--socket PATH] [--token-file PATH] "
-               "[--config PATH] [--server-url ws://HOST:PORT] "
+               "[--config PATH] [--identity PATH] "
+               "[--server-url ws://HOST:PORT] "
                "[--host-id ID] [--host-name NAME]\n");
 }
 
@@ -45,9 +47,10 @@ int main(int argc, char** argv) {
   std::string socket_path = paths.socket_path;
   std::string token_path = paths.token_path;
   std::string config_path = neodesk::config::DefaultConfigPath();
+  std::string identity_path = neodesk::identity::DefaultIdentityPath();
   std::string server_url;
-  std::string host_id = "host";
-  std::string host_name = "NeoDesk Host";
+  std::string host_id;
+  std::string host_name;
 
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
@@ -56,6 +59,8 @@ int main(int argc, char** argv) {
       token_path = argv[++i];
     } else if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
       config_path = argv[++i];
+    } else if (std::strcmp(argv[i], "--identity") == 0 && i + 1 < argc) {
+      identity_path = argv[++i];
     } else if (std::strcmp(argv[i], "--server-url") == 0 && i + 1 < argc) {
       server_url = argv[++i];
     } else if (std::strcmp(argv[i], "--host-id") == 0 && i + 1 < argc) {
@@ -110,6 +115,29 @@ int main(int argc, char** argv) {
   std::vector<neodesk::config::IceServer> ice_servers =
       neodesk::config::BuildIceServers(config.network);
 
+  const bool host_id_override = !host_id.empty();
+  const bool host_name_override = !host_name.empty();
+  bool identity_created = false;
+  auto identity = neodesk::identity::LoadOrCreateIdentity(
+      identity_path, "", &identity_created);
+  if (!identity) {
+    std::fprintf(stderr, "neodesk-hostd: failed to load identity %s: %s\n",
+                 identity_path.c_str(), identity.error().message.c_str());
+    return 1;
+  }
+  if (!host_id_override) {
+    host_id = identity->device_id;
+  }
+  if (!host_name_override) {
+    host_name = identity->device_name;
+  }
+  neodesk::observability::Info(
+      "hostd", identity_created ? "identity.created" : "identity.loaded",
+      identity_created ? "Device identity created" : "Device identity loaded",
+      {{"device_id", identity->device_id},
+       {"device_name", identity->device_name},
+       {"identity_path", identity_path}});
+
   neodesk::hostd::HostdService::Options options;
   options.socket_path = socket_path;
   options.token = *token;
@@ -117,6 +145,7 @@ int main(int argc, char** argv) {
   options.ice_servers = std::move(ice_servers);
   options.host_id = host_id;
   options.host_name = host_name;
+  options.require_control_approval = config.control.require_approval;
   auto service_result = neodesk::hostd::HostdService::Create(options);
   if (!service_result) {
     std::fprintf(stderr, "neodesk-hostd: failed to start service: %s\n",

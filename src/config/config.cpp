@@ -377,6 +377,17 @@ Result<AppConfig> ParseConfig(std::string_view json) {
       }
     }
   }
+  if (auto control = Field(root, "control"); control) {
+    if (!control->is_object()) {
+      return InvalidConfig("control must be an object");
+    }
+    if (auto approval = Field(*control, "require_approval"); approval) {
+      if (!approval->is_boolean()) {
+        return InvalidConfig("control.require_approval must be a boolean");
+      }
+      config.control.require_approval = approval->get<bool>();
+    }
+  }
   NormalizeNetworkConfig(&config.network);
   auto valid = ValidateConfig(config);
   if (!valid) {
@@ -400,9 +411,12 @@ std::string SerializeConfig(const AppConfig& config) {
                                    {"credential", server.credential}});
   }
   network["turn_servers"] = std::move(turns);
+  nlohmann::json control;
+  control["require_approval"] = normalized.control.require_approval;
   nlohmann::json root;
   root["schema_version"] = normalized.schema_version;
   root["network"] = std::move(network);
+  root["control"] = std::move(control);
   return root.dump(2) + "\n";
 }
 

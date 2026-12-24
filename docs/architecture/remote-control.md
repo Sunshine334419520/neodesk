@@ -33,7 +33,7 @@ neodesk-hostd (Host) ─── WebRTC P2P ─── neodesk-server (v0 HTTP + WS
 - `src/hostd/`：
   - `FrameScheduler`：采集回调无阻塞提交 → 工作线程取最新帧推给 `VideoPublisher`，统计 submitted/pushed/replaced/dropped
   - `HostSession`：Host 流程——启用时本地 CSPRNG 生成 6 位配对码并立即返回（不依赖信令）；若配置了信令服务器，则在后台线程用 Host 生成的配对码注册会话并连接 WS（失败只置 `signaling_state=error`，保留配对码与本地状态）；未配置信令时 `signaling_state=disabled`，配对码仍正常展示，待后续 LAN 直连提供传输路径。每个 Controller 加入后独立创建 NeoRtc Runtime/Session、`control`(可靠) / `input`(无序不可靠) / `input-events`(可靠) DataChannel、发布 H.264 视频（共享采集帧 fanout 到各参与者的 FrameScheduler/VideoPublisher）；通过 `PeerTextChannel` 按 `Envelope.from` 解复用各 Controller 信令。`SessionDomain` 维护多参与者与单一控制租约（同一时间仅一人持有控制权，其他人只读观看）；配对码在 Host 开启被控期间持续有效，允许后续参与者继续用同一码加入；最后一个参与者离开时停止采集但保留会话与配对码
-  - `HostdService`：默认使用真实 `HostSession`（信令 URL 可为空）；旧的本地调试假会话仅在显式 `Options::debug_local_mode = true`（测试）时启用；`host.set_enabled` 不再同步等待信令，立即返回本地配对码；IPC 状态合并 `HostSession::Snapshot()`（含 `signaling_state`）；新增 `host.set_network_config`
+  - `HostdService`：默认使用真实 `HostSession`（信令 URL 可为空）；旧的本地调试假会话仅在显式 `Options::debug_local_mode = true`（测试）时启用；`host.set_enabled` 不再同步等待信令，立即返回本地配对码；IPC 状态合并 `HostSession::Snapshot()`（含 `signaling_state`、`require_control_approval`）；新增 `host.set_network_config` 与 `host.set_control_approval`
 - `src/client/ControllerSession`：配对码加入 HTTP → 创建 NeoRtc Session → WS 加入 → Answerer 信令 → 接收远端视频到 `VideoSink` → 处理 DataChannel → 控制请求/释放/10s 续租 → 发送二进制输入事件。
 - **远端鼠标光标与相对鼠标模式**：
   - Windows Host 采集关闭视频内嵌光标（`capture_cursor=false`），DXGI DDA 的独立指针形状（COLOR/MASKED_COLOR/MONOCHROME 光栅化为 BGRA8 straight-alpha + hotspot + shape id）和位置/可见性通过 `control.cursor.mode`（`separate`）+ `control.cursor.shape`（形状缓存）+ `control.cursor.state`（位置/可见性）走可靠 `control` DataChannel 发送；macOS Host 仍使用视频内嵌光标并发送 `embedded` 模式
@@ -45,7 +45,7 @@ neodesk-hostd (Host) ─── WebRTC P2P ─── neodesk-server (v0 HTTP + WS
   - 点击 Connect 后创建独立会话窗口：整个内容区铺满远端视频（Metal `VideoSurface`，无固定顶/底栏）；连接中显示居中状态卡片。浮动控件默认折叠为左上角圆形悬浮按钮（sliders 图标），可拖动，点击展开为玻璃质感工具栏，再次点击按钮折叠；展开后展示 host、实时 FPS、分辨率、控制状态、分辨率档位循环按钮（Auto 默认/1080p/720p/480p）、Request/Release control 与 Disconnect。分辨率档位通过 `control.video.config` 下发 Host 重启采集并广播。会话窗口使用 Slint `min-width/min-height` 作为可调整约束并由 C++ 设置初始尺寸（避免 Slint 将根窗口固定为初始宽高导致窗口无法缩放/全屏拉伸）；原生 macOS 标题栏绿色全屏按钮可用（`NSWindowCollectionBehaviorFullScreenPrimary`），Metal 视频视图每帧同步到 Slint 视图 bounds，使窗口缩放与全屏时视频渲染区域跟随调整。控制授予时本地窗口级输入捕获只转发该会话窗口事件（展开的浮动控件区域除外）
   - 设置窗口（主窗口 Header `Settings`，内容区可滚动）集中放置 Hosting 开关、Network & ICE（信令服务器、STUN/TURN 配置，保存到本地 `config.json` 并通过 IPC 应用到 hostd）、系统权限授权、视频编解码加速开关（Hardware encoding / Hardware decoding，硬件不可用时自动回退软件，作用于新连接）与调试诊断信息（session、capture、frames、input、lease、error），主界面不展示调试细节
   - macOS 原生窗口统一将标题栏配置为不透明深色（即使 Slint 画布透明用于视频合成）
-- `apps/neodesk-hostd` 新增 `--server-url` / `--host-id` / `--host-name` / `--config`；`apps/neodesk` 新增 `--server-url` / `--config`（以及测试用 `--auto-pair`、`--open-settings`）。两端启动时读取各自默认配置文件，`--server-url` 作为临时调试覆盖；STUN/TURN 配置传入 Host/Controller 的 NeoRtc Session ICE 配置。
+- `apps/neodesk-hostd` 新增 `--server-url` / `--host-id` / `--host-name` / `--config` / `--identity`；启动时加载或创建独立身份文件（`src/hostd/identity.*`，120-bit CSPRNG `device_id`，格式 `nd1-XXXX-...`，默认设备名取机器名），默认用持久 `device_id`/`device_name` 作为 Host 身份注册到信令；`--host-id`/`--host-name` 仅作调试覆盖；`apps/neodesk` 新增 `--server-url` / `--config`（以及测试用 `--auto-pair`、`--open-settings`）。两端启动时读取各自默认配置文件，`--server-url` 作为临时调试覆盖；STUN/TURN 配置传入 Host/Controller 的 NeoRtc Session ICE 配置。
 
 ## 2. 控制面与信令流程
 
@@ -62,6 +62,7 @@ neodesk-hostd (Host) ─── WebRTC P2P ─── neodesk-server (v0 HTTP + WS
 1. Controller 在 `control` DataChannel 发送 `control.lease.request`
 2. Host 校验参与者后用 `SessionDomain::RequestControl` 进入 `pending`，状态广播到 `neodesk` UI
 3. 用户点击 Approve/Deny → IPC `host.session.approve/deny` → Host 回复 `control.lease.grant` / `deny`
+   - v0 默认：Host 配置 `control.require_approval=false`（默认）时，收到 `control.lease.request` 立即批准并广播 `control.lease.grant`（配对码即授权）；仅当 `require_approval=true` 时才停留在 `pending` 等待 Host UI Approve/Deny。
 4. 授予后 Controller 的 `InputCapture` 启用：鼠标/键盘事件编码为 `protocol::InputEvent` 二进制帧，经 `input`（移动/滚轮，不可靠）或 `input-events`（按键，可靠）DataChannel 发送
 5. Host 每条输入事件先通过 `SessionDomain::CanSendInput(controller, now)` 权威闸门，再调用 `InputInjector`；租约过期/撤销/释放/Controller 断开时调用 `ReleaseAll` 并广播 `control.lease.revoke`
 6. Controller 每 10 秒发送 `control.lease.renew` 续租（TTL 30 秒）
@@ -69,7 +70,7 @@ neodesk-hostd (Host) ─── WebRTC P2P ─── neodesk-server (v0 HTTP + WS
 ## 4. 验证
 
 - `neodesk_server_signaling_test`：配对 HTTP API、同一配对码多参与者加入、WS 加入/在线状态、Offer/Answer 中继、鉴权失败
-- `neodesk_hostd_real_session_test`：真实 Server + HostdService + ControllerSession + Fake 采集/注入器端到端——配对、双 Controller 同时使用同一码连接并同时收到视频、控制租约仲裁/审批/输入注入/释放、参与者逐个离开后会话与配对码保持有效、最后一人离开停止采集、新 Controller 可继续用同一码加入
+- `neodesk_hostd_real_session_test`：真实 Server + HostdService + ControllerSession + Fake 采集/注入器端到端——配对、双 Controller 同时使用同一码连接并同时收到视频、控制租约仲裁/默认自动授予与手动审批切换/输入注入/释放、参与者逐个离开后会话与配对码保持有效、最后一人离开停止采集、新 Controller 可继续用同一码加入
 - `neodesk_hostd_frame_scheduler_test`：最新帧合并与 dropped 统计
 - `neodesk_platform_input_test`：HID 映射与注入/捕获参数校验
 - 手动全栈冒烟：`neodesk-server` + `neodesk-hostd --server-url` + `neodesk --server-url --auto-pair CODE`，Controller UI 实际显示远端画面并收到真实帧（见截图验证）

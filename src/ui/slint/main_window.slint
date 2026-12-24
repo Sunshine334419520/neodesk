@@ -931,6 +931,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> error_message: "";
 
     in-out property <string> diag_hostd: "offline";
+    in-out property <string> diag_device: "—";
     in-out property <string> diag_session_state: "idle";
     in-out property <string> diag_session_id: "—";
     in-out property <string> diag_pairing_code: "—";
@@ -952,6 +953,7 @@ export component SettingsWindow inherits Window {
     in-out property <string> network_status: "";
     in-out property <bool> network_status_error: false;
     in-out property <string> network_config_path: "";
+    in-out property <bool> require_control_approval: false;
 
     // Outermost scrollbar: hidden until the user scrolls.
     property <bool> scrollbar_visible: false;
@@ -968,6 +970,7 @@ export component SettingsWindow inherits Window {
     callback set_hardware_encoder(bool);
     callback set_hardware_decoder(bool);
     callback save_network_settings();
+    callback set_require_control_approval(bool);
 
     Rectangle {
         x: 0;
@@ -1099,6 +1102,44 @@ export component SettingsWindow inherits Window {
                         label: "Grant Accessibility";
                         clicked => {
                             root.request_permission("input");
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 44px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Require approval";
+                        color: #E2E8F0;
+                        font-size: 13px;
+                        font-weight: 600;
+                        width: 170px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Ask before granting remote control; otherwise knowing the pairing code authorizes control";
+                        color: #7C8BA0;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Badge {
+                        text: root.require_control_approval ? "On" : "Off";
+                        tone: root.require_control_approval ? #FBBF24 : #34D399;
+                        fill: root.require_control_approval ? #2E220C : #0F2E22;
+                        edge: root.require_control_approval ? #6B4E16 : #1F6B4E;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    ToggleSwitch {
+                        checked: root.require_control_approval;
+                        toggle_enabled: root.connected;
+                        y: (parent.height - self.height) / 2;
+                        toggled(enabled) => {
+                            root.require_control_approval = enabled;
+                            root.set_require_control_approval(enabled);
                         }
                     }
                 }
@@ -1549,6 +1590,10 @@ export component SettingsWindow inherits Window {
                     label: "hostd";
                     value: root.diag_hostd;
                     value_color: root.connected ? #86EFAC : #FCD34D;
+                }
+                DiagnosticRow {
+                    label: "Device";
+                    value: root.diag_device;
                 }
                 DiagnosticRow {
                     label: "Session state";

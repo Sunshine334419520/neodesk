@@ -27,6 +27,8 @@ constexpr std::string_view kMethodSetVideoPreferences =
     "host.set_video_preferences";
 constexpr std::string_view kMethodSetNetworkConfig =
     "host.set_network_config";
+constexpr std::string_view kMethodSetControlApproval =
+    "host.set_control_approval";
 constexpr std::string_view kEventStateChanged = "host.state_changed";
 
 std::string_view LeaseStateName(ControlLeaseState state) {
@@ -88,7 +90,9 @@ ipc::Result<std::unique_ptr<HostdService>> HostdService::Create(
 }
 
 HostdService::HostdService(Options options)
-    : options_(std::move(options)), ice_servers_(options_.ice_servers) {}
+    : options_(std::move(options)),
+      ice_servers_(options_.ice_servers),
+      require_control_approval_(options_.require_control_approval) {}
 
 HostdService::~HostdService() { Stop(); }
 
@@ -137,6 +141,11 @@ void HostdService::RegisterHandlers() {
       std::string(kMethodSetNetworkConfig),
       [this](const nlohmann::json& params) {
         return HandleSetNetworkConfig(params);
+      });
+  server_->RegisterMethod(
+      std::string(kMethodSetControlApproval),
+      [this](const nlohmann::json& params) {
+        return HandleSetControlApproval(params);
       });
   server_->SetClientConnectedHandler(
       [this](std::shared_ptr<ipc::RpcPeer> peer) {
@@ -258,6 +267,9 @@ nlohmann::json HostdService::BuildStateLocked(core::LeaseTimePoint now) {
         {"can_send_input", false},
         {"error", ""},
         {"input_state", "disabled"},
+        {"host_id", options_.host_id},
+        {"host_name", options_.host_name},
+        {"require_control_approval", require_control_approval_},
         {"capture", nlohmann::json::object()},
     };
     for (auto it = snapshot.begin(); it != snapshot.end(); ++it) {
@@ -282,6 +294,9 @@ nlohmann::json HostdService::BuildStateLocked(core::LeaseTimePoint now) {
       {"can_send_input", false},
       {"error", ""},
       {"input_state", "disabled"},
+      {"host_id", options_.host_id},
+      {"host_name", options_.host_name},
+      {"require_control_approval", require_control_approval_},
       {"video", {{"hardware_encoder", hardware_encoder_}}},
       {"capture", CaptureStateJsonLocked()},
   };
@@ -346,6 +361,7 @@ ipc::JsonResult HostdService::HandleSetEnabled(const nlohmann::json& params) {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         session_options.hardware_encoder = hardware_encoder_;
+        session_options.require_control_approval = require_control_approval_;
         session_options.ice_servers = ice_servers_;
       }
       session_options.create_capturer = options_.create_capturer;
@@ -794,6 +810,37 @@ ipc::JsonResult HostdService::HandleSetNetworkConfig(
   if (was_enabled) {
     return ipc::Error{ipc::ErrorCode::NotImplemented,
                       "real host mode requires NeoRtc (NEODESK_BUILD_NEORTC=ON)"};
+  }
+#endif
+  nlohmann::json state;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state = BuildStateLocked(std::chrono::steady_clock::now());
+  }
+  BroadcastState(state);
+  return state;
+}
+
+ipc::JsonResult HostdService::HandleSetControlApproval(
+    const nlohmann::json& params) {
+  if (!params.is_object() || !params.contains("require_approval") ||
+      !params["require_approval"].is_boolean()) {
+    return ipc::Error{ipc::ErrorCode::InvalidArgument,
+                      "params.require_approval must be a boolean"};
+  }
+  const bool require_approval = params["require_approval"].get<bool>();
+  std::shared_ptr<HostSession> real_session;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    require_control_approval_ = require_approval;
+    options_.require_control_approval = require_approval;
+#if NEODESK_HOSTD_HAVE_RTC
+    real_session = real_session_;
+#endif
+  }
+#if NEODESK_HOSTD_HAVE_RTC
+  if (real_session) {
+    real_session->SetRequireControlApproval(require_approval);
   }
 #endif
   nlohmann::json state;

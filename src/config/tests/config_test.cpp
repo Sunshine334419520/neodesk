@@ -33,6 +33,7 @@ TEST(ConfigTest, DefaultsAndSerializeRoundTrip) {
   defaults.network.turn_servers = {
       TurnServer{"", "ignored", "ignored"},
       TurnServer{" turn:t:3478 ", " user ", " pass "}};
+  defaults.control.require_approval = true;
 
   const std::string text = neodesk::config::SerializeConfig(defaults);
   auto parsed = neodesk::config::ParseConfig(text);
@@ -46,6 +47,7 @@ TEST(ConfigTest, DefaultsAndSerializeRoundTrip) {
   ASSERT_EQ(parsed->network.turn_servers.size(), 1u);
   EXPECT_EQ(parsed->network.turn_servers[0],
             (TurnServer{"turn:t:3478", "user", "pass"}));
+  EXPECT_TRUE(parsed->control.require_approval);
 }
 
 TEST(ConfigTest, ParseRejectsInvalidContent) {
@@ -78,6 +80,10 @@ TEST(ConfigTest, ParseRejectsInvalidContent) {
   auto relay_without_url = neodesk::config::ParseConfig(
       R"({"schema_version": 1, "network": {"mode": "relay"}})");
   ASSERT_FALSE(relay_without_url.has_value());
+
+  auto bad_control = neodesk::config::ParseConfig(
+      R"({"schema_version": 1, "control": {"require_approval": "yes"}})");
+  ASSERT_FALSE(bad_control.has_value());
 }
 
 TEST(ConfigTest, ParseConnectionModeAliases) {

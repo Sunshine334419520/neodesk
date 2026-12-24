@@ -15,6 +15,8 @@
 | [0009](0009-dependency-management.md) | 第三方依赖管理：FetchContent 精确 pin，暂不引入 Conan | 已接受 |
 | [0010](0010-test-framework.md) | 测试框架选用 GoogleTest + CTest | 已接受 |
 | [0011](0011-video-presentation-native-gpu.md) | 视频呈现采用各平台原生 GPU 渲染，不引入 SDL3 | 已接受 |
+| [0012](0012-pairing-code-authorization.md) | 配对码作为控制授权与手动批准设置 | 已接受 |
+| [0013](0013-device-identity.md) | 设备身份（Phase 1：持久化随机 device_id） | 已接受 |
 
 ## 模板
 

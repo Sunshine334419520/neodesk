@@ -157,7 +157,7 @@ neodesk/
 | `NeoRtc::neortc` | `src/neortc/` | neobase + libwebrtc | 通用 RTC SDK：Session/Track/DataChannel/信令抽象 |
 | `Neodesk::protocol` | `src/protocol/` | neobase | 信令 JSON、DataChannel 消息、能力位/租约消息定义；纯数据 |
 | `Neodesk::core` | `src/core/` | neobase, protocol | 领域模型与状态机；不碰 I/O、线程、OS、UI |
-| `Neodesk::config` | `src/config/` | neobase | 设备级本地配置（信令、STUN/TURN）模型、校验与原子持久化 |
+| `Neodesk::config` | `src/config/` | neobase | 设备级本地配置（信令、STUN/TURN、控制授权策略）模型、校验与原子持久化 |
 | `Neodesk::platform` | `src/platform/` | neobase, OS SDK | 平台能力接口 + 三平台实现；不依赖上层 |
 | `Neodesk::signaling` | `src/signaling/` | neobase, protocol, neortc | 实现 Neodesk 信令协议，适配 `neortc::SignalingTransport` |
 | `Neodesk::client` | `src/client/` | neobase, protocol, core, platform, neortc, signaling | 出站会话逻辑 |
@@ -205,9 +205,9 @@ neodesk/
 
 ### 6.2 会话建立
 
-1. Host 用户开启「允许被控」→ hostd 向 server 注册/创建会话，获得配对码 + WS 地址 + ICE server 配置。
-2. Controller 输入配对码 → server 通知 hostd → 经 IPC 由 Host UI 弹出确认（显示对方身份与授权能力）。
-3. 用户批准 → server 签发双方会话 Token（内含能力位）→ 双方连接 WS 信令交换 SDP/ICE → ICE 连通（STUN 打洞）→ WebRTC P2P 建立。
+1. Host 用户开启「允许被控」→ hostd 本地生成配对码并立即返回；若配置了信令服务器则在后台注册/创建会话并获得 WS 地址 + ICE server 配置。
+2. Controller 输入配对码 → server 查表通知 hostd → 签发双方会话 Token（内含能力位）→ 双方连接 WS 信令交换 SDP/ICE → ICE 连通（STUN 打洞）→ WebRTC P2P 建立。
+3. 默认情况下知道配对码即授权控制，Controller 请求控制时 Host 立即授予，不弹出手动确认；Settings 可开启 `control.require_approval` 要求 Host UI Approve/Deny，Host 可随时 Revoke。
 4. Host 发布屏幕视频；建立 `control` / `input` / `input-events` / `file` 数据通道。
 
 ### 6.3 屏幕视频流
@@ -230,7 +230,7 @@ neodesk/
 - 状态机：`Idle → Pending → Granted(holder, ttl) → Idle`；Host（hostd）是唯一权威，客户端 UI 仅依据广播渲染；消息带单调 epoch 防旧消息覆盖。
 - 流程：Controller 经 `control` 通道发 `lease.request` → hostd → IPC → Host UI 弹窗确认 → hostd 置 `Granted` 并广播 `lease.granted`（同时更新 Host 端指示），持有者开始发送输入；持有者周期 `lease.renew`，超时或断线由 hostd 自动回收并广播 `lease.revoked`。
 - 能力与会话 Token 中的“控制能力”是入场资格；租约决定“此刻谁能实际发输入”，二者分离。
-- **v0 简化**：会话批准即视为唯一控制者获得租约，内部仍用同一状态机；多人申请、接力、转移留到 v2。
+- **v0 简化**：持有有效配对码加入的 Controller 默认可直接请求并立即获得控制租约（配对码即授权；可通过 `control.require_approval` 改为 Host 手动批准），内部仍用同一状态机；多人申请、接力、转移留到 v2。
 - Agent 复用同一租约机制，Host 可随时收回。
 
 ### 6.6 Agent 操作

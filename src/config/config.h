@@ -43,11 +43,20 @@ struct NetworkConfig {
   friend bool operator==(const NetworkConfig&, const NetworkConfig&) = default;
 };
 
+struct ControlConfig {
+  // When false (default), a peer that presents the pairing code is granted
+  // control immediately. When true, the Host UI must approve each request.
+  bool require_approval = false;
+
+  friend bool operator==(const ControlConfig&, const ControlConfig&) = default;
+};
+
 struct AppConfig {
   static constexpr int kCurrentSchemaVersion = 1;
 
   int schema_version = kCurrentSchemaVersion;
   NetworkConfig network;
+  ControlConfig control;
 
   friend bool operator==(const AppConfig&, const AppConfig&) = default;
 };
