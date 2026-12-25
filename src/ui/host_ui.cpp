@@ -2017,6 +2017,11 @@ struct HostUi::Impl {
         slint::ComponentWeakHandle<SessionWindow>(session_ui->window);
     auto weak_main = weak_window;
     std::weak_ptr<ControllerHolder> weak_holder = controller_holder;
+    // Attach the video surface first so its D3D11 device can be shared with
+    // the hardware decoder for zero-copy native frame display.
+    if (session_ui->video_surface && !session_ui->video_attached) {
+      EnsureSessionVideoAttached();
+    }
     client::ControllerSessionOptions session_options;
     session_options.server_url = session_ui->server_url;
     session_options.pairing_code = session_ui->pairing_code;
@@ -2024,6 +2029,12 @@ struct HostUi::Impl {
     session_options.display_name = "NeoDesk Controller";
     session_options.hardware_decoder = hardware_decoder_;
     session_options.ice_servers = config::BuildIceServers(network_config_);
+    if (session_ui->video_surface) {
+      session_options.gpu_device.type =
+          session_ui->video_surface->NativeDeviceType();
+      session_options.gpu_device.handle =
+          session_ui->video_surface->NativeDeviceHandle();
+    }
     session_options.video_sink = session_ui->video_sink.get();
     session_options.on_state_changed = [weak_session, weak_main,
                                         weak_holder]() {

@@ -85,4 +85,8 @@ neodesk-hostd (Host) ─── WebRTC P2P ─── neodesk-server (v0 HTTP + WS
 - 权限自动请求：Host 开启被控时自动请求 Screen Recording 与 Accessibility，并在控制请求/批准时再次请求缺失权限；HostSession 定时轮询权限状态，授权后自动更新 `input_state`、推送 `permissions` 状态并启动/恢复采集。Controller 在点击 Request control 以及控制被授予时自动请求输入监听/Input Monitoring 权限（`CGRequestListenEventAccess`）。设置界面始终展示三项权限状态与手动申请按钮。Metal 视频子视图通过 `hitTest` 返回 nil，避免拦截 Slint UI 和输入捕获窗口的鼠标事件
 - 尚未实现剪贴板/文件传输、音频、Agent 执行器与审计落盘（Agent 后续规划见 [`agent-executor.md`](agent-executor.md)）
 - H.264 编解码支持硬件/软件选择：macOS 使用 VideoToolbox（`VTCompressionSession` / `VTDecompressionSession`），Windows 使用 Media Foundation 硬件 MFT；硬件不可用或初始化失败时自动回退到 OpenH264 软件编码 / FFmpeg 软件解码。设置界面可分别设置 Host 硬件编码和 Controller 硬件解码；两者独立，软件编码的 H.264 码流可被对端硬件解码（已有跨组合测试）
-- 当前 Windows 硬件编码器从 CPU NV12 样本输入 Media Foundation 硬件 MFT（已去掉软件编码 CPU 开销）；macOS 硬件编码器可直接接收采集侧原生 CVPixelBuffer；硬件解码输出转换为 CPU I420 后交给现有 VideoSurface（零拷贝解码显示列为后续优化）
+- 零拷贝视频链路（Phase 1/2/3）：
+  - Windows Host：采集输出池化 D3D11 NV12 纹理（`prefer_native_gpu_frames` + `VideoFrame::FromNative`），共享同一 `ID3D11Device`（`RuntimeConfig::gpu_device`）给 D3D11-aware Media Foundation 硬件编码器，经 `MFCreateDXGISurfaceBuffer` 原生表面输入（支持异步 V2 MFT 的 NeedInput/HaveOutput 事件驱动），失败时回退 CPU NV12 输入 MFT 或 OpenH264 软件编码；CPU 回退通过 staging 读回保留。
+  - Windows Controller：D3D11-aware Media Foundation 解码器输出原生 NV12 纹理（按 display aperture 裁剪 macroblock padding），经 native `VideoFrame` → `FromWebRtcVideoFrame` 保留 → `D3D11VideoSurface` SRV 直接采样显示；解码器必须在类型协商前设置 `CODECAPI_AVLowLatencyMode`（`VT_UI4`）以避免 Microsoft H.264 解码 MFT 缓存约 20 帧；硬件/原生路径不可用时回退 CPU I420/软件解码。
+  - macOS：VideoToolbox 编码消费原生 CVPixelBuffer；解码输出原生 CVPixelBuffer 直通 `MetalVideoSurface`（已实现，待 macOS 环境验证）；CPU I420 回退保留。
+  - 详见 `docs/architecture/zero-copy.md`。

@@ -59,10 +59,22 @@ struct VideoCodecConfig {
   bool hardware_decoder = true;
 };
 
+// Optional native GPU device shared with the host's capture/display layers.
+// type:
+//   "d3d11"   Windows: handle is an ID3D11Device* (borrowed; NeoRtc retains
+//             its own COM reference for the Runtime lifetime).
+// Empty type or null handle disables GPU-native codec paths; hardware codecs
+// then use CPU input/output (with software fallback still available).
+struct NativeDevice {
+  std::string type;
+  void* handle = nullptr;
+};
+
 struct RuntimeConfig {
   Executor* executor = nullptr;  // nullptr -> NeoRtc internal callback thread
   Logger* logger = nullptr;
   VideoCodecConfig video;
+  NativeDevice gpu_device;
 };
 
 }  // namespace neortc

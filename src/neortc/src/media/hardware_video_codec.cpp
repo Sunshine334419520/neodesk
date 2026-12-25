@@ -17,7 +17,9 @@ class FallbackVideoEncoder final : public webrtc::VideoEncoder {
   FallbackVideoEncoder(const webrtc::Environment& env,
                        webrtc::SdpVideoFormat format,
                        std::unique_ptr<webrtc::VideoEncoder> hardware)
-      : env_(env), format_(std::move(format)), hardware_(std::move(hardware)) {}
+      : env_(env),
+        format_(std::move(format)),
+        hardware_(std::move(hardware)) {}
 
   ~FallbackVideoEncoder() override { Release(); }
 
@@ -224,15 +226,17 @@ class FallbackVideoDecoder final : public webrtc::VideoDecoder {
 }  // namespace
 
 std::unique_ptr<webrtc::VideoEncoder> CreateHardwareOrFallbackH264Encoder(
-    const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) {
-  auto hardware = CreatePlatformHardwareH264Encoder(env, format);
+    const webrtc::Environment& env, const webrtc::SdpVideoFormat& format,
+    const neortc::NativeDevice& gpu_device) {
+  auto hardware = CreatePlatformHardwareH264Encoder(env, format, gpu_device);
   return std::make_unique<FallbackVideoEncoder>(env, format,
                                                 std::move(hardware));
 }
 
 std::unique_ptr<webrtc::VideoDecoder> CreateHardwareOrFallbackH264Decoder(
-    const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) {
-  auto hardware = CreatePlatformHardwareH264Decoder(env, format);
+    const webrtc::Environment& env, const webrtc::SdpVideoFormat& format,
+    const neortc::NativeDevice& gpu_device) {
+  auto hardware = CreatePlatformHardwareH264Decoder(env, format, gpu_device);
   return std::make_unique<FallbackVideoDecoder>(std::move(hardware));
 }
 

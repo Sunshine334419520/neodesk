@@ -61,10 +61,15 @@ struct DisplayInfo {
 // the lifetime of the underlying CVPixelBuffer. The handle is borrowed for the
 // duration of the callback if callers only inspect the frame synchronously.
 //
-// CPU-backed frames (Windows DXGI capture, and any other capturer that cannot
-// hand a native GPU buffer to the encoder) set `data` to packed pixels owned by
-// `buffer_ref`: for Bgra8 one BGRA8 image with `data_stride` bytes per row; for
-// Nv12 the Y plane at `data` (stride_y) followed by the interleaved UV plane at
+// Windows DXGI capture with prefer_native_gpu_frames=true delivers a pooled
+// D3D11 NV12 texture (NativeFrameKind::D3D11Texture): `native_handle` is an
+// ID3D11Texture2D* kept alive by `buffer_ref`, `data` is null and stride
+// fields are zero. If the native path is unavailable it falls back to CPU
+// frames described below.
+//
+// CPU-backed frames set `data` to packed pixels owned by `buffer_ref`: for
+// Bgra8 one BGRA8 image with `data_stride` bytes per row; for Nv12 the Y plane
+// at `data` (stride_y) followed by the interleaved UV plane at
 // data + stride_y * height (stride_uv, height/2 rows).
 struct ScreenFrame {
   ScreenFrameFormat format = ScreenFrameFormat::Nv12;
@@ -92,6 +97,11 @@ struct ScreenCaptureConfig {
   int max_fps = 30;
   bool capture_cursor = true;
   ScreenFrameFormat pixel_format = ScreenFrameFormat::Nv12;
+  // Windows DXGI: deliver pooled GPU-native D3D11 NV12 textures when the
+  // VideoProcessor path and texture pool are available. When false, or when
+  // the GPU path is unavailable / capture_cursor is enabled, CPU frames are
+  // delivered as before.
+  bool prefer_native_gpu_frames = false;
 };
 
 struct ScreenCaptureStats {
@@ -149,6 +159,12 @@ class ScreenCapturer {
   virtual bool IsRunning() const = 0;
   virtual ScreenCaptureConfig Config() const = 0;
   virtual ScreenCaptureStats Stats() const = 0;
+
+  // Optional native GPU device used for native frames ("d3d11" on Windows).
+  // Borrowed pointer; valid while the capturer is running. Empty/null when
+  // frames are CPU-backed or unsupported.
+  virtual std::string NativeDeviceType() const { return {}; }
+  virtual void* NativeDeviceHandle() const { return nullptr; }
 };
 
 // Platform implementation (ScreenCaptureKit on macOS, DXGI Desktop Duplication

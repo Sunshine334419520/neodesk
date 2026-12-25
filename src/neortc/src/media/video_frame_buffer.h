@@ -52,11 +52,29 @@ class VideoFrameBuffer {
 
   virtual Result<VideoFrame> ToCpuI420() const = 0;
 
+  // Optional fast CPU fallback for NV12 consumers (for example a Media
+  // Foundation encoder that cannot consume native GPU surfaces): copy the
+  // frame directly into caller-owned CPU Y/UV planes without allocating an
+  // intermediate frame or converting through I420. Returns false when the
+  // frame cannot provide NV12 data; destination contents are undefined then.
+  virtual bool CopyToCpuNv12(std::uint8_t* dst_y, int dst_stride_y,
+                             std::uint8_t* dst_uv,
+                             int dst_stride_uv) const {
+    (void)dst_y;
+    (void)dst_stride_y;
+    (void)dst_uv;
+    (void)dst_stride_uv;
+    return false;
+  }
+
   // Native-handle access for platform renderers. Type tag is an opaque
   // identifier chosen by the platform adapter (e.g. "cvpixelbuffer",
   // "iosurface", "d3d11_texture", "dma_buf").
   virtual std::string_view native_handle_type() const noexcept { return {}; }
   virtual const void* native_handle() const noexcept { return nullptr; }
+  // Optional subresource/slice index for native texture arrays (0 for
+  // regular single-slice textures).
+  virtual int native_subresource() const noexcept { return 0; }
 };
 
 }  // namespace neortc::internal

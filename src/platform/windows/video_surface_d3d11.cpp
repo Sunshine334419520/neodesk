@@ -62,25 +62,26 @@ VSOut VSMain(uint vid : SV_VertexID)
 
 float4 PSMain(VSOut input) : SV_Target
 {
+    float2 uv = input.uv * pad.xy;
     if (color2.z > 0.5 && color2.z < 1.5)
     {
-        float3 rgb = texY.Sample(samp, input.uv).rgb;
+        float3 rgb = texY.Sample(samp, uv).rgb;
         return float4(rgb, 1.0);
     }
-    float y = (texY.Sample(samp, input.uv).r * 255.0 - color.z) / color.w;
+    float y = (texY.Sample(samp, uv).r * 255.0 - color.z) / color.w;
     y = clamp(y, 0.0, 1.0);
     float cb;
     float cr;
     if (color2.z > 1.5)
     {
-        float2 uv = texU.Sample(samp, input.uv).rg;
-        cb = (uv.x * 255.0 - color2.x) / color2.y;
-        cr = (uv.y * 255.0 - color2.x) / color2.y;
+        float2 chroma = texU.Sample(samp, uv).rg;
+        cb = (chroma.x * 255.0 - color2.x) / color2.y;
+        cr = (chroma.y * 255.0 - color2.x) / color2.y;
     }
     else
     {
-        cb = (texU.Sample(samp, input.uv).r * 255.0 - color2.x) / color2.y;
-        cr = (texV.Sample(samp, input.uv).r * 255.0 - color2.x) / color2.y;
+        cb = (texU.Sample(samp, uv).r * 255.0 - color2.x) / color2.y;
+        cr = (texV.Sample(samp, uv).r * 255.0 - color2.x) / color2.y;
     }
     float kr = color.x;
     float kb = color.y;
@@ -97,7 +98,7 @@ struct alignas(16) FrameConstants {
   float dest_rect[4] = {0, 0, 0, 0};
   float color[4] = {0.299f, 0.114f, 16.0f, 219.0f};
   float color2[4] = {128.0f, 224.0f, 0.0f, 0.0f};
-  float pad[4] = {0, 0, 0, 0};
+  float pad[4] = {1.0f, 1.0f, 0, 0};
 };
 static_assert(sizeof(FrameConstants) == 64, "FrameConstants layout");
 
@@ -122,6 +123,7 @@ struct PendingFrame {
   bool is_texture = false;
   int width = 0;
   int height = 0;
+  int subresource = 0;
   std::shared_ptr<CpuFrameBuffer> cpu;
   ComPtr<ID3D11Texture2D> texture;
   FrameMeta meta;
@@ -308,6 +310,7 @@ class D3D11VideoSurface final : public VideoSurface {
         pending_.is_texture = true;
         pending_.width = frame.width;
         pending_.height = frame.height;
+        pending_.subresource = frame.subresource;
         pending_.cpu.reset();
         pending_.texture = std::move(texture);
         pending_.meta = MakeMeta(frame);
@@ -337,6 +340,16 @@ class D3D11VideoSurface final : public VideoSurface {
   void SetPresentationCallback(PresentationCallback callback) override {
     std::lock_guard<std::mutex> lock(presentation_mutex_);
     presentation_callback_ = std::move(callback);
+  }
+
+  std::string NativeDeviceType() const override {
+    return native_device_.load(std::memory_order_acquire) != nullptr
+               ? std::string("d3d11")
+               : std::string();
+  }
+
+  void* NativeDeviceHandle() const override {
+    return static_cast<void*>(native_device_.load(std::memory_order_acquire));
   }
 
   VideoSurfaceStats Stats() const override {
@@ -427,6 +440,7 @@ class D3D11VideoSurface final : public VideoSurface {
       ReleaseDeviceResources();
       return false;
     }
+    native_device_.store(device_.Get(), std::memory_order_release);
     return true;
   }
 
@@ -505,6 +519,7 @@ class D3D11VideoSurface final : public VideoSurface {
   }
 
   void ReleaseDeviceResources() {
+    native_device_.store(nullptr, std::memory_order_release);
     ReleaseSwapchain();
     y_tex_.Reset();
     u_tex_.Reset();
@@ -867,34 +882,52 @@ class D3D11VideoSurface final : public VideoSurface {
       }
       D3D11_TEXTURE2D_DESC texture_desc{};
       frame.texture->GetDesc(&texture_desc);
-      src_w = static_cast<int>(texture_desc.Width);
-      src_h = static_cast<int>(texture_desc.Height);
-      D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
-      srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-      srv_desc.Texture2D.MipLevels = 1;
+      const int texture_w = static_cast<int>(texture_desc.Width);
+      const int texture_h = static_cast<int>(texture_desc.Height);
+      if (texture_w <= 0 || texture_h <= 0) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      // frame.width/height describe the visible (cropped) region of the
+      // texture, e.g. 320x180 inside a macroblock-padded 320x192 decoded
+      // surface. Scale sampling UVs so padding rows/columns are skipped.
+      src_w = frame.width > 0 ? std::min(frame.width, texture_w) : texture_w;
+      src_h = frame.height > 0 ? std::min(frame.height, texture_h) : texture_h;
+      constants.pad[0] = static_cast<float>(src_w) / texture_w;
+      constants.pad[1] = static_cast<float>(src_h) / texture_h;
+      const auto create_srv =
+          [&](DXGI_FORMAT format,
+              ComPtr<ID3D11ShaderResourceView>& out) -> bool {
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+        if (texture_desc.ArraySize > 1) {
+          srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+          srv_desc.Texture2DArray.MostDetailedMip = 0;
+          srv_desc.Texture2DArray.MipLevels = 1;
+          const UINT mip_levels = std::max<UINT>(1, texture_desc.MipLevels);
+          const UINT slice =
+              static_cast<UINT>(std::max(0, frame.subresource)) / mip_levels;
+          srv_desc.Texture2DArray.FirstArraySlice =
+              std::min(slice, texture_desc.ArraySize - 1);
+          srv_desc.Texture2DArray.ArraySize = 1;
+        } else {
+          srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+          srv_desc.Texture2D.MipLevels = 1;
+        }
+        srv_desc.Format = format;
+        return SUCCEEDED(device_->CreateShaderResourceView(
+            frame.texture.Get(), &srv_desc, out.GetAddressOf()));
+      };
       if (texture_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
           texture_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
-        srv_desc.Format = texture_desc.Format;
-        if (FAILED(device_->CreateShaderResourceView(
-                frame.texture.Get(), &srv_desc,
-                texture_srv0.GetAddressOf()))) {
+        if (!create_srv(texture_desc.Format, texture_srv0)) {
           dropped_.fetch_add(1, std::memory_order_relaxed);
           return;
         }
         srvs[0] = texture_srv0.Get();
         constants.color2[2] = 1.0f;
       } else if (texture_desc.Format == DXGI_FORMAT_NV12) {
-        srv_desc.Format = DXGI_FORMAT_R8_UNORM;
-        if (FAILED(device_->CreateShaderResourceView(
-                frame.texture.Get(), &srv_desc,
-                texture_srv0.GetAddressOf()))) {
-          dropped_.fetch_add(1, std::memory_order_relaxed);
-          return;
-        }
-        srv_desc.Format = DXGI_FORMAT_R8G8_UNORM;
-        if (FAILED(device_->CreateShaderResourceView(
-                frame.texture.Get(), &srv_desc,
-                texture_srv1.GetAddressOf()))) {
+        if (!create_srv(DXGI_FORMAT_R8_UNORM, texture_srv0) ||
+            !create_srv(DXGI_FORMAT_R8G8_UNORM, texture_srv1)) {
           dropped_.fetch_add(1, std::memory_order_relaxed);
           return;
         }
@@ -1117,6 +1150,7 @@ class D3D11VideoSurface final : public VideoSurface {
   std::atomic<bool> stop_requested_{false};
   bool thread_exited_ = false;
   std::atomic<bool> attached_{false};
+  std::atomic<ID3D11Device*> native_device_{nullptr};
 
   std::mutex notify_mutex_;
   std::condition_variable notify_cv_;

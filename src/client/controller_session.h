@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include "config/config.h"
+#include "neortc/types.h"
 #include "neortc/video.h"
 #include "signaling/error.h"
 
@@ -42,6 +43,9 @@ struct ControllerSessionOptions {
   // Prefer VideoToolbox/Media Foundation H.264 decoding; falls back to the
   // software decoder when hardware initialization fails.
   bool hardware_decoder = true;
+  // Optional native GPU device shared with the video surface for zero-copy
+  // hardware decode output (Windows: "d3d11" + ID3D11Device*).
+  neortc::NativeDevice gpu_device;
   // STUN/TURN servers from the persisted network configuration.
   std::vector<config::IceServer> ice_servers;
   neortc::VideoSink* video_sink = nullptr;

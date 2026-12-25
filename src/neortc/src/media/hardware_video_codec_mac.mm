@@ -912,6 +912,8 @@ class VideoToolboxDecoder final : public webrtc::VideoDecoder {
       CFDictionarySetValue(attrs.get(), kCVPixelBufferIOSurfacePropertiesKey,
                            io_surface.get());
     }
+    CFDictionarySetValue(attrs.get(), kCVPixelBufferMetalCompatibilityKey,
+                         kCFBooleanTrue);
 
     VTDecompressionOutputCallbackRecord record{};
     record.decompressionOutputCallback = &VideoToolboxDecoder::OutputCallback;
@@ -974,13 +976,46 @@ class VideoToolboxDecoder final : public webrtc::VideoDecoder {
 
     CVPixelBufferRef pixel_buffer =
         static_cast<CVPixelBufferRef>(image_buffer);
+    const int width = static_cast<int>(CVPixelBufferGetWidth(pixel_buffer));
+    const int height = static_cast<int>(CVPixelBufferGetHeight(pixel_buffer));
+
+    // Zero-copy path: keep the IOSurface-backed CVPixelBuffer as a native
+    // frame so MetalVideoSurface can sample it via CVMetalTextureCache.
+    if (width > 0 && height > 0) {
+      CVPixelBufferRetain(pixel_buffer);
+      std::shared_ptr<const void> ownership(
+          pixel_buffer, [](const void* pointer) {
+            CVPixelBufferRelease(static_cast<CVPixelBufferRef>(
+                const_cast<void*>(pointer)));
+          });
+      neortc::NativeVideoBuffer native;
+      native.type = "cvpixelbuffer";
+      native.handle = pixel_buffer;
+      native.ownership = ownership;
+      native.width = width;
+      native.height = height;
+      const OSType format = CVPixelBufferGetPixelFormatType(pixel_buffer);
+      native.format = format == kCVPixelFormatType_32BGRA
+                          ? neortc::PixelFormat::BGRA
+                          : neortc::PixelFormat::NV12;
+      auto neo_frame = neortc::VideoFrame::FromNative(native);
+      if (neo_frame) {
+        auto webrtc_frame = ToWebRtcVideoFrame(
+            *neo_frame, meta.rtp_timestamp, meta.color_space);
+        if (webrtc_frame) {
+          callback->Decoded(*webrtc_frame, std::nullopt, std::nullopt);
+          return;
+        }
+      }
+      // Native wrapping failed; ownership releases the extra retain and we
+      // fall through to the CPU I420 conversion fallback.
+    }
+
     if (CVPixelBufferLockBaseAddress(pixel_buffer,
                                      kCVPixelBufferLock_ReadOnly) !=
         kCVReturnSuccess) {
       return;
     }
-    const int width = static_cast<int>(CVPixelBufferGetWidth(pixel_buffer));
-    const int height = static_cast<int>(CVPixelBufferGetHeight(pixel_buffer));
     webrtc::scoped_refptr<webrtc::I420Buffer> i420 =
         webrtc::I420Buffer::Create(width, height);
     const OSType format = CVPixelBufferGetPixelFormatType(pixel_buffer);
@@ -1070,14 +1105,18 @@ HardwareCodecInfo QueryPlatformHardwareH264Info() {
 }
 
 std::unique_ptr<webrtc::VideoEncoder> CreatePlatformHardwareH264Encoder(
-    const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) {
+    const webrtc::Environment& env, const webrtc::SdpVideoFormat& format,
+    const neortc::NativeDevice& gpu_device) {
+  (void)gpu_device;
   return std::make_unique<VideoToolboxEncoder>(env, format);
 }
 
 std::unique_ptr<webrtc::VideoDecoder> CreatePlatformHardwareH264Decoder(
-    const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) {
+    const webrtc::Environment& env, const webrtc::SdpVideoFormat& format,
+    const neortc::NativeDevice& gpu_device) {
   (void)env;
   (void)format;
+  (void)gpu_device;
   return std::make_unique<VideoToolboxDecoder>();
 }
 

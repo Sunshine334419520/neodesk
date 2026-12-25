@@ -9,8 +9,8 @@
 namespace neortc::internal {
 
 std::unique_ptr<webrtc::VideoEncoderFactory> CreateNeoVideoEncoderFactory(
-    const VideoCodecConfig& config);
+    const VideoCodecConfig& config, const neortc::NativeDevice& gpu_device);
 std::unique_ptr<webrtc::VideoDecoderFactory> CreateNeoVideoDecoderFactory(
-    const VideoCodecConfig& config);
+    const VideoCodecConfig& config, const neortc::NativeDevice& gpu_device);
 
 }  // namespace neortc::internal

@@ -77,6 +77,7 @@ neortc::Result<platform::NativeVideoFrame> ToNativeVideoFrame(
   native.handle = handle;
   native.width = buffer->width();
   native.height = buffer->height();
+  native.subresource = buffer->native_subresource();
   native.timestamp_us = static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now().time_since_epoch())

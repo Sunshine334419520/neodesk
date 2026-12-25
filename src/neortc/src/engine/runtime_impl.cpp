@@ -71,7 +71,9 @@ Result<std::unique_ptr<Runtime>> RuntimeImpl::Create(RuntimeConfig config) {
 }
 
 RuntimeImpl::RuntimeImpl(RuntimeConfig config)
-    : logger_(config.logger), video_config_(config.video) {
+    : logger_(config.logger),
+      video_config_(config.video),
+      gpu_device_(std::move(config.gpu_device)) {
   if (config.executor) {
     executor_ = config.executor;
   } else {
@@ -149,8 +151,10 @@ Result<void> RuntimeImpl::Initialize() {
                  "failed to start WebRTC signaling thread"};
   }
 
-  auto encoder_factory = CreateNeoVideoEncoderFactory(video_config_);
-  auto decoder_factory = CreateNeoVideoDecoderFactory(video_config_);
+  auto encoder_factory =
+      CreateNeoVideoEncoderFactory(video_config_, gpu_device_);
+  auto decoder_factory =
+      CreateNeoVideoDecoderFactory(video_config_, gpu_device_);
   if (logger_) {
     const HardwareCodecInfo hw = QueryPlatformHardwareH264Info();
     logger_->Log(
@@ -160,7 +164,9 @@ Result<void> RuntimeImpl::Initialize() {
             " (available=" + (hw.encoder_available ? "yes" : "no") +
             "), hardware_decoder=" +
             std::string(video_config_.hardware_decoder ? "on" : "off") +
-            " (available=" + (hw.decoder_available ? "yes" : "no") + ")");
+            " (available=" + (hw.decoder_available ? "yes" : "no") + ")"
+            ", gpu_device=" +
+            (gpu_device_.type.empty() ? "none" : gpu_device_.type));
   }
 
   factory_ = webrtc::CreatePeerConnectionFactory(

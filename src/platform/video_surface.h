@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace neodesk::platform {
 
@@ -31,6 +32,10 @@ struct NativeVideoFrame {
   std::int64_t receive_timestamp_us = 0;
   std::int64_t decode_start_us = 0;
   std::int64_t decode_finish_us = 0;
+
+  // Optional native subresource/slice index (Windows D3D11 texture arrays;
+  // 0 for regular single-slice textures).
+  int subresource = 0;
 
   // CpuI420 planes.
   const uint8_t* y = nullptr;
@@ -107,6 +112,12 @@ class VideoSurface {
   }
 
   virtual VideoSurfaceStats Stats() const = 0;
+
+  // Optional native GPU device backing this surface ("d3d11" on Windows).
+  // Borrowed pointer; valid while the surface stays attached with the same
+  // device. Used by the app to configure zero-copy hardware codecs.
+  virtual std::string NativeDeviceType() const { return {}; }
+  virtual void* NativeDeviceHandle() const { return nullptr; }
 };
 
 // Platform native implementation (Metal on macOS, D3D11 on Windows).

@@ -8,6 +8,16 @@
 
 #if defined(__APPLE__)
 #include <CoreVideo/CoreVideo.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d11.h>
+#include <wrl/client.h>
 #endif
 
 #include "media/video_frame_buffer.h"
@@ -226,6 +236,265 @@ TEST(VideoFrameTest, NativeBufferWrapAndUnwrap) {
   ASSERT_FALSE(converted.has_value());
   EXPECT_EQ(converted.error().code, ErrorCode::NotSupported);
 }
+
+#if defined(_WIN32)
+TEST(VideoFrameTest, NativeD3D11TextureConvertsToCpuI420) {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  D3D_FEATURE_LEVEL level{};
+  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+                                 nullptr, 0, D3D11_SDK_VERSION,
+                                 device.GetAddressOf(), &level,
+                                 context.GetAddressOf());
+  ASSERT_TRUE(SUCCEEDED(hr) && device && context);
+  constexpr int width = 4;
+  constexpr int height = 2;
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  ComPtr<ID3D11Texture2D> texture;
+  hr = device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+  ASSERT_TRUE(SUCCEEDED(hr) && texture);
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 255);
+  context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(),
+                             width * 4, 0);
+
+  ComPtr<ID3D11Texture2D> keep = texture;
+  std::shared_ptr<const void> ownership(
+      keep.Get(), [keep](const void*) mutable { keep.Reset(); });
+  neortc::NativeVideoBuffer native;
+  native.type = "d3d11_texture";
+  native.handle = texture.Get();
+  native.ownership = ownership;
+  native.width = width;
+  native.height = height;
+  native.format = PixelFormat::BGRA;
+  native.timestamp = std::chrono::microseconds{321};
+
+  auto frame = VideoFrame::FromNative(native);
+  ASSERT_TRUE(frame.has_value()) << frame.error().message;
+  auto converted = frame->ToCpuI420();
+  ASSERT_TRUE(converted.has_value()) << converted.error().message;
+  EXPECT_EQ(converted->format(), PixelFormat::I420);
+  EXPECT_EQ(converted->width(), width);
+  EXPECT_EQ(converted->height(), height);
+  ASSERT_EQ(converted->plane(0).size(), static_cast<size_t>(width * height));
+  for (uint8_t y : converted->plane(0)) {
+    EXPECT_EQ(y, 235);
+  }
+  for (uint8_t u : converted->plane(1)) {
+    EXPECT_EQ(u, 128);
+  }
+  for (uint8_t v : converted->plane(2)) {
+    EXPECT_EQ(v, 128);
+  }
+  auto internal = neortc::detail::VideoFrameAccess::Unwrap(*frame);
+  ASSERT_NE(internal, nullptr);
+  std::vector<uint8_t> nv12_y(width * height);
+  std::vector<uint8_t> nv12_uv(width * (height / 2));
+  EXPECT_FALSE(internal->CopyToCpuNv12(nv12_y.data(), width, nv12_uv.data(),
+                                       width));
+}
+
+TEST(VideoFrameTest, NativeD3D11Nv12CopyToCpuNv12) {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  D3D_FEATURE_LEVEL level{};
+  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+                                 nullptr, 0, D3D11_SDK_VERSION,
+                                 device.GetAddressOf(), &level,
+                                 context.GetAddressOf());
+  ASSERT_TRUE(SUCCEEDED(hr) && device && context);
+  constexpr int width = 4;
+  constexpr int height = 4;
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_NV12;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = 0;
+  ComPtr<ID3D11Texture2D> texture;
+  hr = device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+  if (FAILED(hr) || !texture) {
+    GTEST_SKIP() << "WARP does not support NV12 textures";
+  }
+  std::vector<uint8_t> nv12(static_cast<size_t>(width) * height * 3 / 2, 0);
+  for (int i = 0; i < width * height; ++i) {
+    nv12[static_cast<size_t>(i)] = static_cast<uint8_t>(i + 1);
+  }
+  for (int i = 0; i < width * (height / 2); ++i) {
+    nv12[static_cast<size_t>(width * height + i)] =
+        static_cast<uint8_t>(100 + i);
+  }
+  context->UpdateSubresource(texture.Get(), 0, nullptr, nv12.data(), width,
+                             0);
+
+  ComPtr<ID3D11Texture2D> keep = texture;
+  std::shared_ptr<const void> ownership(
+      keep.Get(), [keep](const void*) mutable { keep.Reset(); });
+  neortc::NativeVideoBuffer native;
+  native.type = "d3d11_texture";
+  native.handle = texture.Get();
+  native.ownership = ownership;
+  native.width = width;
+  native.height = height;
+  native.format = PixelFormat::NV12;
+
+  auto frame = VideoFrame::FromNative(native);
+  ASSERT_TRUE(frame.has_value()) << frame.error().message;
+  auto internal = neortc::detail::VideoFrameAccess::Unwrap(*frame);
+  ASSERT_NE(internal, nullptr);
+  std::vector<uint8_t> out_y(width * height);
+  std::vector<uint8_t> out_uv(width * (height / 2));
+  ASSERT_TRUE(internal->CopyToCpuNv12(out_y.data(), width, out_uv.data(),
+                                      width));
+  for (int i = 0; i < width * height; ++i) {
+    EXPECT_EQ(out_y[static_cast<size_t>(i)], nv12[static_cast<size_t>(i)]);
+  }
+  for (int i = 0; i < width * (height / 2); ++i) {
+    EXPECT_EQ(out_uv[static_cast<size_t>(i)],
+              nv12[static_cast<size_t>(width * height + i)]);
+  }
+}
+
+TEST(VideoFrameTest, NativeD3D11Nv12CroppedTextureArrayReadback) {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  D3D_FEATURE_LEVEL level{};
+  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+                                 nullptr, 0, D3D11_SDK_VERSION,
+                                 device.GetAddressOf(), &level,
+                                 context.GetAddressOf());
+  ASSERT_TRUE(SUCCEEDED(hr) && device && context);
+  constexpr int width = 8;
+  constexpr int visible_height = 6;
+  constexpr int texture_height = 8;
+  constexpr int array_size = 2;
+  constexpr int selected_slice = 1;
+
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = texture_height;
+  desc.MipLevels = 1;
+  desc.ArraySize = array_size;
+  desc.Format = DXGI_FORMAT_NV12;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = 0;
+  ComPtr<ID3D11Texture2D> texture;
+  hr = device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+  if (FAILED(hr) || !texture) {
+    GTEST_SKIP() << "WARP does not support NV12 texture arrays";
+  }
+
+  constexpr size_t plane_size =
+      static_cast<size_t>(width) * texture_height;
+  constexpr size_t uv_size = static_cast<size_t>(width) * (texture_height / 2);
+  std::vector<uint8_t> slice_data(plane_size + uv_size, 0);
+  for (int row = 0; row < texture_height; ++row) {
+    for (int col = 0; col < width; ++col) {
+      slice_data[static_cast<size_t>(row) * width + col] =
+          static_cast<uint8_t>(16 + row * width + col);
+    }
+  }
+  for (int row = 0; row < texture_height / 2; ++row) {
+    for (int col = 0; col < width / 2; ++col) {
+      const size_t index = plane_size + static_cast<size_t>(row) * width +
+                           static_cast<size_t>(col) * 2;
+      slice_data[index] = static_cast<uint8_t>(50 + row * 4 + col);
+      slice_data[index + 1] = static_cast<uint8_t>(150 + row * 4 + col);
+    }
+  }
+  for (int slice = 0; slice < array_size; ++slice) {
+    const UINT subresource = D3D11CalcSubresource(0, slice, 1);
+    const uint8_t* source =
+        slice == selected_slice ? slice_data.data() : nullptr;
+    if (slice == selected_slice) {
+      context->UpdateSubresource(texture.Get(), subresource, nullptr, source,
+                                 width, 0);
+    }
+  }
+  {
+    // Clear the non-selected slice so reading the wrong subresource is
+    // detectable.
+    std::vector<uint8_t> zero(plane_size + uv_size, 0);
+    context->UpdateSubresource(texture.Get(), D3D11CalcSubresource(0, 0, 1),
+                               nullptr, zero.data(), width, 0);
+  }
+
+  ComPtr<ID3D11Texture2D> keep = texture;
+  std::shared_ptr<const void> ownership(
+      keep.Get(), [keep](const void*) mutable { keep.Reset(); });
+  neortc::NativeVideoBuffer native;
+  native.type = "d3d11_texture";
+  native.handle = texture.Get();
+  native.ownership = ownership;
+  native.width = width;
+  native.height = visible_height;
+  native.format = PixelFormat::NV12;
+  native.subresource = selected_slice;
+
+  auto frame = VideoFrame::FromNative(native);
+  ASSERT_TRUE(frame.has_value()) << frame.error().message;
+  ASSERT_EQ(frame->width(), width);
+  ASSERT_EQ(frame->height(), visible_height);
+
+  auto internal = neortc::detail::VideoFrameAccess::Unwrap(*frame);
+  ASSERT_NE(internal, nullptr);
+  std::vector<uint8_t> out_y(width * visible_height);
+  std::vector<uint8_t> out_uv(width * (visible_height / 2));
+  ASSERT_TRUE(internal->CopyToCpuNv12(out_y.data(), width, out_uv.data(),
+                                      width));
+  for (int row = 0; row < visible_height; ++row) {
+    for (int col = 0; col < width; ++col) {
+      EXPECT_EQ(out_y[static_cast<size_t>(row) * width + col],
+                slice_data[static_cast<size_t>(row) * width + col]);
+    }
+  }
+  for (int row = 0; row < visible_height / 2; ++row) {
+    for (int col = 0; col < width; ++col) {
+      EXPECT_EQ(
+          out_uv[static_cast<size_t>(row) * width + col],
+          slice_data[plane_size + static_cast<size_t>(row) * width + col]);
+    }
+  }
+
+  auto converted = frame->ToCpuI420();
+  ASSERT_TRUE(converted.has_value()) << converted.error().message;
+  EXPECT_EQ(converted->width(), width);
+  EXPECT_EQ(converted->height(), visible_height);
+  for (int row = 0; row < visible_height; ++row) {
+    for (int col = 0; col < width; ++col) {
+      EXPECT_EQ(
+          converted->plane(0)[static_cast<size_t>(row) * width + col],
+          slice_data[static_cast<size_t>(row) * width + col]);
+    }
+  }
+  for (int row = 0; row < visible_height / 2; ++row) {
+    for (int col = 0; col < width / 2; ++col) {
+      const size_t src =
+          plane_size + static_cast<size_t>(row) * width +
+          static_cast<size_t>(col) * 2;
+      const size_t dst =
+          static_cast<size_t>(row) * (width / 2) + col;
+      EXPECT_EQ(converted->plane(1)[dst], slice_data[src]);
+      EXPECT_EQ(converted->plane(2)[dst], slice_data[src + 1]);
+    }
+  }
+}
+#endif
 
 #if defined(__APPLE__)
 TEST(VideoFrameTest, NativeCvPixelBufferConvertsToCpuI420) {

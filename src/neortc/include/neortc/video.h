@@ -47,6 +47,9 @@ struct NativeVideoBuffer {
   int height = 0;
   PixelFormat format = PixelFormat::NV12;
   std::chrono::microseconds timestamp{0};
+  // Optional native subresource/slice selector (Windows D3D11 texture arrays:
+  // index into the texture array when MipLevels == 1; 0 for regular textures).
+  int subresource = 0;
 };
 
 // Immutable, reference-counted frame. Holds either CPU planes or an opaque

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,6 +15,16 @@
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreVideo/CoreVideo.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d11.h>
+#include <wrl/client.h>
 #endif
 
 namespace neortc {
@@ -117,6 +128,8 @@ class CpuVideoFrameBuffer final : public internal::VideoFrameBuffer {
   }
 
   Result<VideoFrame> ToCpuI420() const override;
+  bool CopyToCpuNv12(std::uint8_t* dst_y, int dst_stride_y,
+                     std::uint8_t* dst_uv, int dst_stride_uv) const override;
 
  private:
   int width_ = 0;
@@ -211,21 +224,173 @@ Result<VideoFrame> CpuVideoFrameBuffer::ToCpuI420() const {
       std::move(strides)));
 }
 
+bool CpuVideoFrameBuffer::CopyToCpuNv12(std::uint8_t* dst_y, int dst_stride_y,
+                                        std::uint8_t* dst_uv,
+                                        int dst_stride_uv) const {
+  if (format_ != PixelFormat::NV12 || planes_.size() < 2 ||
+      strides_.size() < 2) {
+    return false;
+  }
+  const int width = width_;
+  const int height = height_;
+  if (width <= 0 || height <= 0 || !dst_y || !dst_uv ||
+      dst_stride_y < width || dst_stride_uv < width) {
+    return false;
+  }
+  const int chroma_height = (height + 1) / 2;
+  const int uv_row_bytes = ((width + 1) / 2) * 2;
+  if (strides_[0] < width || strides_[1] < uv_row_bytes ||
+      planes_[0].size() <
+          static_cast<size_t>(strides_[0]) * static_cast<size_t>(height - 1) +
+              static_cast<size_t>(width) ||
+      planes_[1].size() <
+          static_cast<size_t>(strides_[1]) *
+                  static_cast<size_t>(chroma_height - 1) +
+              static_cast<size_t>(uv_row_bytes) ||
+      dst_stride_uv < uv_row_bytes) {
+    return false;
+  }
+  for (int row = 0; row < height; ++row) {
+    std::copy_n(planes_[0].data() + static_cast<size_t>(row) * strides_[0],
+                width, dst_y + static_cast<size_t>(row) * dst_stride_y);
+  }
+  for (int row = 0; row < chroma_height; ++row) {
+    std::copy_n(planes_[1].data() + static_cast<size_t>(row) * strides_[1],
+                uv_row_bytes,
+                dst_uv + static_cast<size_t>(row) * dst_stride_uv);
+  }
+  return true;
+}
+
 namespace {
+
+#if defined(_WIN32)
+// Reads a D3D11 texture back to CPU memory through a staging texture. The
+// immediate context is guarded by a process-wide mutex because fallback
+// conversion may be invoked from encoder/decoder threads concurrently.
+struct D3D11MappedTexture {
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+  std::unique_lock<std::mutex> lock;
+  const uint8_t* data = nullptr;
+  int row_pitch = 0;
+  int width = 0;
+  int height = 0;
+  int texture_width = 0;
+  int texture_height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  bool mapped = false;
+
+  D3D11MappedTexture() : lock(ReadbackMutex()) {}
+  ~D3D11MappedTexture() {
+    if (mapped && context && staging) {
+      context->Unmap(staging.Get(), 0);
+    }
+  }
+  D3D11MappedTexture(const D3D11MappedTexture&) = delete;
+  D3D11MappedTexture& operator=(const D3D11MappedTexture&) = delete;
+
+ private:
+  static std::mutex& ReadbackMutex() {
+    static std::mutex mutex;
+    return mutex;
+  }
+};
+
+bool MapD3D11TextureForRead(const void* handle, int expected_width,
+                            int expected_height, int subresource,
+                            D3D11MappedTexture* out) {
+  if (!handle || !out || expected_width <= 0 || expected_height <= 0) {
+    return false;
+  }
+  auto* texture = static_cast<ID3D11Texture2D*>(const_cast<void*>(handle));
+  D3D11_TEXTURE2D_DESC desc{};
+  texture->GetDesc(&desc);
+  // Allow textures larger than the visible region (e.g. macroblock-padded
+  // decoded frames cropped via MF_MT_MINIMUM_DISPLAY_APERTURE).
+  if (static_cast<int>(desc.Width) < expected_width ||
+      static_cast<int>(desc.Height) < expected_height ||
+      desc.SampleDesc.Count != 1) {
+    return false;
+  }
+  if (subresource < 0 ||
+      static_cast<UINT>(subresource) >=
+          std::max<UINT>(1, desc.MipLevels) * desc.ArraySize) {
+    return false;
+  }
+  switch (desc.Format) {
+    case DXGI_FORMAT_NV12:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      break;
+    default:
+      return false;
+  }
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  texture->GetDevice(device.GetAddressOf());
+  if (!device) {
+    return false;
+  }
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+  device->GetImmediateContext(context.GetAddressOf());
+  if (!context) {
+    return false;
+  }
+  D3D11_TEXTURE2D_DESC staging_desc = desc;
+  staging_desc.Usage = D3D11_USAGE_STAGING;
+  staging_desc.BindFlags = 0;
+  staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  staging_desc.MiscFlags = 0;
+  staging_desc.ArraySize = 1;
+  staging_desc.MipLevels = 1;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+  if (FAILED(device->CreateTexture2D(&staging_desc, nullptr,
+                                     staging.GetAddressOf())) ||
+      !staging) {
+    return false;
+  }
+  const UINT mip_levels = std::max<UINT>(1, desc.MipLevels);
+  const UINT array_slice = static_cast<UINT>(subresource) / mip_levels;
+  const UINT source_subresource = array_slice * mip_levels;
+  context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture,
+                                 source_subresource, nullptr);
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) ||
+      !mapped.pData) {
+    return false;
+  }
+  out->staging = std::move(staging);
+  out->context = std::move(context);
+  out->data = static_cast<const uint8_t*>(mapped.pData);
+  out->row_pitch = static_cast<int>(mapped.RowPitch);
+  out->width = expected_width;
+  out->height = expected_height;
+  out->texture_width = static_cast<int>(desc.Width);
+  out->texture_height = static_cast<int>(desc.Height);
+  out->format = desc.Format;
+  out->mapped = true;
+  return true;
+}
+#endif
+
 
 class NativeVideoFrameBuffer final : public internal::VideoFrameBuffer {
  public:
   NativeVideoFrameBuffer(std::string type, const void* handle,
                          std::shared_ptr<const void> ownership, int width,
                          int height, PixelFormat format,
-                         std::chrono::microseconds timestamp)
+                         std::chrono::microseconds timestamp,
+                         int subresource = 0)
       : type_(std::move(type)),
         handle_(handle),
         ownership_(std::move(ownership)),
         width_(width),
         height_(height),
         format_(format),
-        timestamp_(timestamp) {}
+        timestamp_(timestamp),
+        subresource_(subresource) {}
 
   int width() const noexcept override { return width_; }
   int height() const noexcept override { return height_; }
@@ -242,11 +407,14 @@ class NativeVideoFrameBuffer final : public internal::VideoFrameBuffer {
   }
   int stride(std::size_t) const noexcept override { return 0; }
   Result<VideoFrame> ToCpuI420() const override;
+  bool CopyToCpuNv12(std::uint8_t* dst_y, int dst_stride_y,
+                     std::uint8_t* dst_uv, int dst_stride_uv) const override;
 
   std::string_view native_handle_type() const noexcept override {
     return type_;
   }
   const void* native_handle() const noexcept override { return handle_; }
+  int native_subresource() const noexcept override { return subresource_; }
 
  private:
   std::string type_;
@@ -256,6 +424,7 @@ class NativeVideoFrameBuffer final : public internal::VideoFrameBuffer {
   int height_ = 0;
   PixelFormat format_ = PixelFormat::NV12;
   std::chrono::microseconds timestamp_{0};
+  int subresource_ = 0;
 };
 
 Result<VideoFrame> NativeVideoFrameBuffer::ToCpuI420() const {
@@ -371,9 +540,146 @@ Result<VideoFrame> NativeVideoFrameBuffer::ToCpuI420() const {
   return detail::VideoFrameAccess::Wrap(std::make_shared<CpuVideoFrameBuffer>(
       width, height, PixelFormat::I420, timestamp_, std::move(planes),
       std::move(strides)));
+#elif defined(_WIN32)
+  if (type_ != "d3d11_texture" || !handle_) {
+    return Error{ErrorCode::NotSupported,
+                 "native frame is not a D3D11 texture"};
+  }
+  D3D11MappedTexture mapped;
+  if (!MapD3D11TextureForRead(handle_, width_, height_, subresource_,
+                              &mapped)) {
+    return Error{ErrorCode::Internal,
+                 "failed to read back D3D11 texture to CPU"};
+  }
+  const int width = width_;
+  const int height = height_;
+  const int chroma_width = (width + 1) / 2;
+  const int chroma_height = (height + 1) / 2;
+  if (mapped.row_pitch <= 0) {
+    return Error{ErrorCode::Internal, "invalid D3D11 texture row pitch"};
+  }
+  std::vector<uint8_t> y_plane(static_cast<size_t>(width) * height);
+  std::vector<uint8_t> u_plane(
+      static_cast<size_t>(chroma_width) * chroma_height, 128);
+  std::vector<uint8_t> v_plane(
+      static_cast<size_t>(chroma_width) * chroma_height, 128);
+
+  if (mapped.format == DXGI_FORMAT_NV12) {
+    if (mapped.row_pitch < width) {
+      return Error{ErrorCode::Internal, "NV12 texture row pitch too small"};
+    }
+    const uint8_t* y_src = mapped.data;
+    const int y_stride = mapped.row_pitch;
+    const uint8_t* uv_src =
+        mapped.data + static_cast<size_t>(y_stride) * mapped.texture_height;
+    for (int row = 0; row < height; ++row) {
+      std::copy_n(y_src + static_cast<size_t>(row) * y_stride, width,
+                  y_plane.data() + static_cast<size_t>(row) * width);
+    }
+    for (int cy = 0; cy < chroma_height; ++cy) {
+      const uint8_t* row =
+          uv_src + static_cast<size_t>(cy) * y_stride;
+      for (int cx = 0; cx < chroma_width; ++cx) {
+        const size_t dst = static_cast<size_t>(cy) * chroma_width + cx;
+        u_plane[dst] = row[cx * 2];
+        v_plane[dst] = row[cx * 2 + 1];
+      }
+    }
+  } else {
+    // BGRA/RGBA format (sRGB variants share the same memory layout).
+    if (mapped.row_pitch < width * 4) {
+      return Error{ErrorCode::Internal, "packed texture row pitch too small"};
+    }
+    const bool is_bgra = mapped.format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                         mapped.format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    const uint8_t* src = mapped.data;
+    const int src_stride = mapped.row_pitch;
+    for (int row = 0; row < height; ++row) {
+      const uint8_t* line = src + static_cast<size_t>(row) * src_stride;
+      for (int col = 0; col < width; ++col) {
+        const uint8_t* p = line + col * 4;
+        const int r = is_bgra ? p[2] : p[0];
+        const int g = p[1];
+        const int b = is_bgra ? p[0] : p[2];
+        y_plane[static_cast<size_t>(row) * width + col] = RgbToY(r, g, b);
+      }
+    }
+    for (int cy = 0; cy < chroma_height; ++cy) {
+      for (int cx = 0; cx < chroma_width; ++cx) {
+        int sum_r = 0, sum_g = 0, sum_b = 0, count = 0;
+        for (int dy = 0; dy < 2; ++dy) {
+          const int y = cy * 2 + dy;
+          if (y >= height) break;
+          for (int dx = 0; dx < 2; ++dx) {
+            const int x = cx * 2 + dx;
+            if (x >= width) break;
+            const uint8_t* p =
+                src + static_cast<size_t>(y) * src_stride + x * 4;
+            sum_b += is_bgra ? p[0] : p[2];
+            sum_g += p[1];
+            sum_r += is_bgra ? p[2] : p[0];
+            ++count;
+          }
+        }
+        const size_t dst = static_cast<size_t>(cy) * chroma_width + cx;
+        u_plane[dst] = RgbToU(sum_r / count, sum_g / count, sum_b / count);
+        v_plane[dst] = RgbToV(sum_r / count, sum_g / count, sum_b / count);
+      }
+    }
+  }
+
+  std::vector<std::vector<uint8_t>> planes;
+  planes.push_back(std::move(y_plane));
+  planes.push_back(std::move(u_plane));
+  planes.push_back(std::move(v_plane));
+  std::vector<int> strides{width, chroma_width, chroma_width};
+  return detail::VideoFrameAccess::Wrap(std::make_shared<CpuVideoFrameBuffer>(
+      width, height, PixelFormat::I420, timestamp_, std::move(planes),
+      std::move(strides)));
 #else
   return Error{ErrorCode::NotSupported,
                "native frame conversion is not implemented on this platform"};
+#endif
+}
+
+bool NativeVideoFrameBuffer::CopyToCpuNv12(std::uint8_t* dst_y,
+                                           int dst_stride_y,
+                                           std::uint8_t* dst_uv,
+                                           int dst_stride_uv) const {
+#if defined(_WIN32)
+  if (type_ != "d3d11_texture" || !handle_ || !dst_y || !dst_uv) {
+    return false;
+  }
+  D3D11MappedTexture mapped;
+  if (!MapD3D11TextureForRead(handle_, width_, height_, subresource_,
+                              &mapped) ||
+      mapped.format != DXGI_FORMAT_NV12) {
+    return false;
+  }
+  const int width = width_;
+  const int height = height_;
+  const int chroma_height = (height + 1) / 2;
+  if (mapped.row_pitch < width || dst_stride_y < width ||
+      dst_stride_uv < width) {
+    return false;
+  }
+  for (int row = 0; row < height; ++row) {
+    std::copy_n(mapped.data + static_cast<size_t>(row) * mapped.row_pitch,
+                width, dst_y + static_cast<size_t>(row) * dst_stride_y);
+  }
+  const uint8_t* uv_src =
+      mapped.data + static_cast<size_t>(mapped.row_pitch) * mapped.texture_height;
+  for (int row = 0; row < chroma_height; ++row) {
+    std::copy_n(uv_src + static_cast<size_t>(row) * mapped.row_pitch, width,
+                dst_uv + static_cast<size_t>(row) * dst_stride_uv);
+  }
+  return true;
+#else
+  (void)dst_y;
+  (void)dst_stride_y;
+  (void)dst_uv;
+  (void)dst_stride_uv;
+  return false;
 #endif
 }
 
@@ -427,9 +733,12 @@ Result<VideoFrame> VideoFrame::FromNative(const NativeVideoBuffer& buffer) {
       buffer.format != PixelFormat::I420) {
     return InvalidArgument("unsupported native frame format");
   }
+  if (buffer.subresource < 0) {
+    return InvalidArgument("native frame subresource must not be negative");
+  }
   return detail::VideoFrameAccess::Wrap(std::make_shared<NativeVideoFrameBuffer>(
       buffer.type, buffer.handle, buffer.ownership, buffer.width,
-      buffer.height, buffer.format, buffer.timestamp));
+      buffer.height, buffer.format, buffer.timestamp, buffer.subresource));
 }
 
 Result<VideoFrame> VideoFrame::FromI420(

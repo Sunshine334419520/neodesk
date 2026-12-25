@@ -34,9 +34,11 @@ using SoftwareDecoderFactory = webrtc::VideoDecoderFactoryTemplate<
 
 class NeoVideoEncoderFactory final : public webrtc::VideoEncoderFactory {
  public:
-  explicit NeoVideoEncoderFactory(bool prefer_hardware_h264)
+  NeoVideoEncoderFactory(bool prefer_hardware_h264,
+                         neortc::NativeDevice gpu_device)
       : software_(std::make_unique<SoftwareEncoderFactory>()),
-        prefer_hardware_h264_(prefer_hardware_h264) {}
+        prefer_hardware_h264_(prefer_hardware_h264),
+        gpu_device_(std::move(gpu_device)) {}
 
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
     return software_->GetSupportedFormats();
@@ -47,7 +49,8 @@ class NeoVideoEncoderFactory final : public webrtc::VideoEncoderFactory {
       const webrtc::SdpVideoFormat& format) override {
     if (prefer_hardware_h264_ &&
         format.name == webrtc::kH264CodecName) {
-      auto encoder = CreateHardwareOrFallbackH264Encoder(env, format);
+      auto encoder =
+          CreateHardwareOrFallbackH264Encoder(env, format, gpu_device_);
       if (encoder) {
         return encoder;
       }
@@ -66,13 +69,16 @@ class NeoVideoEncoderFactory final : public webrtc::VideoEncoderFactory {
  private:
   std::unique_ptr<SoftwareEncoderFactory> software_;
   const bool prefer_hardware_h264_ = true;
+  neortc::NativeDevice gpu_device_;
 };
 
 class NeoVideoDecoderFactory final : public webrtc::VideoDecoderFactory {
  public:
-  explicit NeoVideoDecoderFactory(bool prefer_hardware_h264)
+  NeoVideoDecoderFactory(bool prefer_hardware_h264,
+                         neortc::NativeDevice gpu_device)
       : software_(std::make_unique<SoftwareDecoderFactory>()),
-        prefer_hardware_h264_(prefer_hardware_h264) {}
+        prefer_hardware_h264_(prefer_hardware_h264),
+        gpu_device_(std::move(gpu_device)) {}
 
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
     return software_->GetSupportedFormats();
@@ -83,7 +89,8 @@ class NeoVideoDecoderFactory final : public webrtc::VideoDecoderFactory {
       const webrtc::SdpVideoFormat& format) override {
     if (prefer_hardware_h264_ &&
         format.name == webrtc::kH264CodecName) {
-      auto decoder = CreateHardwareOrFallbackH264Decoder(env, format);
+      auto decoder =
+          CreateHardwareOrFallbackH264Decoder(env, format, gpu_device_);
       if (decoder) {
         return decoder;
       }
@@ -94,18 +101,21 @@ class NeoVideoDecoderFactory final : public webrtc::VideoDecoderFactory {
  private:
   std::unique_ptr<SoftwareDecoderFactory> software_;
   const bool prefer_hardware_h264_ = true;
+  neortc::NativeDevice gpu_device_;
 };
 
 }  // namespace
 
 std::unique_ptr<webrtc::VideoEncoderFactory> CreateNeoVideoEncoderFactory(
-    const VideoCodecConfig& config) {
-  return std::make_unique<NeoVideoEncoderFactory>(config.hardware_encoder);
+    const VideoCodecConfig& config, const neortc::NativeDevice& gpu_device) {
+  return std::make_unique<NeoVideoEncoderFactory>(config.hardware_encoder,
+                                                  gpu_device);
 }
 
 std::unique_ptr<webrtc::VideoDecoderFactory> CreateNeoVideoDecoderFactory(
-    const VideoCodecConfig& config) {
-  return std::make_unique<NeoVideoDecoderFactory>(config.hardware_decoder);
+    const VideoCodecConfig& config, const neortc::NativeDevice& gpu_device) {
+  return std::make_unique<NeoVideoDecoderFactory>(config.hardware_decoder,
+                                                  gpu_device);
 }
 
 }  // namespace neortc::internal

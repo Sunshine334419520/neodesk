@@ -115,6 +115,63 @@ TEST(ScreenCaptureTest, RejectsInvalidStartArguments) {
 #endif
 }
 
+#if defined(_WIN32)
+TEST(ScreenCaptureTest, PrefersNativeGpuFramesWhenAvailable) {
+  auto capturer_result = CreateScreenCapturer();
+  ASSERT_TRUE(capturer_result.has_value())
+      << capturer_result.error().message;
+  auto capturer = std::move(*capturer_result);
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::vector<ScreenFrame> frames;
+  ScreenCaptureConfig config;
+  config.max_width = 640;
+  config.max_height = 360;
+  config.max_fps = 15;
+  config.pixel_format = ScreenFrameFormat::Nv12;
+  config.capture_cursor = false;
+  config.prefer_native_gpu_frames = true;
+
+  auto start = capturer->Start(
+      config,
+      [&](const ScreenFrame& frame) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (frames.size() < 2) {
+          frames.push_back(frame);
+        }
+        cv.notify_all();
+      });
+  if (!start.has_value()) {
+    GTEST_SKIP() << "No interactive desktop for DXGI capture: "
+                 << start.error().message;
+  }
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    cv.wait_for(lock, 8s, [&] { return !frames.empty(); });
+  }
+  capturer->Stop();
+  ASSERT_FALSE(frames.empty()) << "no frame received within timeout";
+  const ScreenFrame& frame = frames.front();
+  if (frame.native_kind != NativeFrameKind::D3D11Texture) {
+    // GPU path unavailable on this device/session; CPU fallback must still
+    // produce valid NV12 frames.
+    EXPECT_EQ(frame.native_kind, NativeFrameKind::CpuPacked);
+    EXPECT_NE(frame.data, nullptr);
+    return;
+  }
+  EXPECT_EQ(frame.format, ScreenFrameFormat::Nv12);
+  EXPECT_NE(frame.native_handle, nullptr);
+  EXPECT_EQ(frame.data, nullptr);
+  ASSERT_NE(frame.buffer_ref, nullptr);
+  EXPECT_EQ(frame.buffer_ref.get(), frame.native_handle);
+  EXPECT_GT(frame.width, 0);
+  EXPECT_GT(frame.height, 0);
+  EXPECT_LE(frame.width, 640);
+  EXPECT_LE(frame.height, 360);
+}
+#endif
+
 #if defined(__APPLE__) || defined(_WIN32)
 TEST(ScreenCaptureTest, CapturesScreenFramesWhenPermitted) {
   if (!HasScreenCapturePermission()) {

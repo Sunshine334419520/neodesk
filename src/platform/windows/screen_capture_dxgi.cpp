@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -708,39 +709,8 @@ class GpuNv12Converter {
       return false;
     }
 
-    RECT src_rect{0, 0, source_w, source_h};
-    RECT dst_rect{0, 0, target_w, target_h};
-    video_context_->VideoProcessorSetStreamFrameFormat(
-        processor_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-    video_context_->VideoProcessorSetStreamSourceRect(processor_.Get(), 0, TRUE,
-                                                      &src_rect);
-    video_context_->VideoProcessorSetStreamDestRect(processor_.Get(), 0, TRUE,
-                                                    &dst_rect);
-    video_context_->VideoProcessorSetOutputTargetRect(processor_.Get(), TRUE,
-                                                      &dst_rect);
-    const D3D11_VIDEO_PROCESSOR_ROTATION vp_rotation =
-        ToVideoProcessorRotation(rotation);
-    video_context_->VideoProcessorSetStreamRotation(
-        processor_.Get(), 0,
-        vp_rotation != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY, vp_rotation);
-    if (video_context1_) {
-      video_context1_->VideoProcessorSetStreamColorSpace1(
-          processor_.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-      video_context1_->VideoProcessorSetOutputColorSpace1(
-          processor_.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-      video_context1_->VideoProcessorSetStreamAutoProcessingMode(
-          processor_.Get(), 0, FALSE);
-    } else {
-      D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_space{};
-      in_space.RGB_Range = 0;
-      in_space.YCbCr_Matrix = 1;
-      D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_space{};
-      out_space.RGB_Range = 0;
-      out_space.YCbCr_Matrix = 1;
-      video_context_->VideoProcessorSetStreamColorSpace(processor_.Get(), 0,
-                                                        &in_space);
-      video_context_->VideoProcessorSetOutputColorSpace(processor_.Get(),
-                                                        &out_space);
+    if (!ConfigureStream(source_w, source_h, target_w, target_h, rotation)) {
+      return false;
     }
 
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
@@ -789,7 +759,86 @@ class GpuNv12Converter {
     return true;
   }
 
+  // GPU->GPU path: convert directly into a caller-owned NV12 texture. No
+  // staging texture is created and no CPU readback/copy happens.
+  bool ConvertToTexture(ID3D11Texture2D* source, DXGI_FORMAT source_format,
+                        int source_w, int source_h, int oriented_w,
+                        int oriented_h, int target_w, int target_h,
+                        DXGI_MODE_ROTATION rotation,
+                        ID3D11Texture2D* target) {
+    (void)oriented_w;
+    (void)oriented_h;
+    if (!video_device_ || !video_context_ || !source || !target) {
+      return false;
+    }
+    if (!EnsureProcessor(source_w, source_h, target_w, target_h) ||
+        !EnsureInputView(source, source_format) ||
+        !ConfigureStream(source_w, source_h, target_w, target_h, rotation)) {
+      return false;
+    }
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view_desc{};
+    view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    view_desc.Texture2D.MipSlice = 0;
+    ComPtr<ID3D11VideoProcessorOutputView> target_view;
+    if (FAILED(video_device_->CreateVideoProcessorOutputView(
+            target, enumerator_.Get(), &view_desc,
+            target_view.GetAddressOf())) ||
+        !target_view) {
+      return false;
+    }
+    D3D11_VIDEO_PROCESSOR_STREAM stream{};
+    stream.Enable = TRUE;
+    stream.pInputSurface = input_view_.Get();
+    if (FAILED(video_context_->VideoProcessorBlt(
+            processor_.Get(), target_view.Get(), 0, 1, &stream))) {
+      return false;
+    }
+    // Make sure the blit referencing the duplicated desktop texture is
+    // submitted before the caller releases the DDA frame.
+    context_->Flush();
+    return true;
+  }
+
  private:
+  bool ConfigureStream(int source_w, int source_h, int target_w, int target_h,
+                       DXGI_MODE_ROTATION rotation) {
+    RECT src_rect{0, 0, source_w, source_h};
+    RECT dst_rect{0, 0, target_w, target_h};
+    video_context_->VideoProcessorSetStreamFrameFormat(
+        processor_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    video_context_->VideoProcessorSetStreamSourceRect(processor_.Get(), 0, TRUE,
+                                                      &src_rect);
+    video_context_->VideoProcessorSetStreamDestRect(processor_.Get(), 0, TRUE,
+                                                    &dst_rect);
+    video_context_->VideoProcessorSetOutputTargetRect(processor_.Get(), TRUE,
+                                                      &dst_rect);
+    const D3D11_VIDEO_PROCESSOR_ROTATION vp_rotation =
+        ToVideoProcessorRotation(rotation);
+    video_context_->VideoProcessorSetStreamRotation(
+        processor_.Get(), 0,
+        vp_rotation != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY, vp_rotation);
+    if (video_context1_) {
+      video_context1_->VideoProcessorSetStreamColorSpace1(
+          processor_.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+      video_context1_->VideoProcessorSetOutputColorSpace1(
+          processor_.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+      video_context1_->VideoProcessorSetStreamAutoProcessingMode(
+          processor_.Get(), 0, FALSE);
+    } else {
+      D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_space{};
+      in_space.RGB_Range = 0;
+      in_space.YCbCr_Matrix = 1;
+      D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_space{};
+      out_space.RGB_Range = 0;
+      out_space.YCbCr_Matrix = 1;
+      video_context_->VideoProcessorSetStreamColorSpace(processor_.Get(), 0,
+                                                        &in_space);
+      video_context_->VideoProcessorSetOutputColorSpace(processor_.Get(),
+                                                        &out_space);
+    }
+    return true;
+  }
+
   bool EnsureProcessor(int source_w, int source_h, int target_w, int target_h) {
     if (processor_ && processor_source_w_ == source_w &&
         processor_source_h_ == source_h && processor_target_w_ == target_w &&
@@ -913,6 +962,119 @@ class GpuNv12Converter {
   int output_target_w_ = 0;
   int output_target_h_ = 0;
 };
+
+// Pool of GPU NV12 textures handed out as ScreenFrame native buffers.
+// ScreenFrame::buffer_ref keeps the lease alive; when the last reference is
+// released the texture returns to the pool for reuse.
+class NativeTexturePool;
+
+class NativeTextureLease final {
+ public:
+  NativeTextureLease(std::shared_ptr<NativeTexturePool> pool,
+                     ComPtr<ID3D11Texture2D> texture, int width, int height);
+  ~NativeTextureLease();
+  NativeTextureLease(const NativeTextureLease&) = delete;
+  NativeTextureLease& operator=(const NativeTextureLease&) = delete;
+
+  ID3D11Texture2D* get() const { return texture_.Get(); }
+
+ private:
+  std::shared_ptr<NativeTexturePool> pool_;
+  ComPtr<ID3D11Texture2D> texture_;
+  int width_ = 0;
+  int height_ = 0;
+};
+
+class NativeTexturePool final
+    : public std::enable_shared_from_this<NativeTexturePool> {
+ public:
+  static std::shared_ptr<NativeTexturePool> Create(ID3D11Device* device) {
+    if (!device) {
+      return nullptr;
+    }
+    return std::shared_ptr<NativeTexturePool>(
+        new NativeTexturePool(device));
+  }
+
+  std::shared_ptr<NativeTextureLease> Acquire(int width, int height) {
+    if (width <= 0 || height <= 0 || !device_) {
+      return nullptr;
+    }
+    ComPtr<ID3D11Texture2D> texture;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (width_ != width || height_ != height) {
+        free_.clear();
+        width_ = width;
+        height_ = height;
+      }
+      if (!free_.empty()) {
+        texture = std::move(free_.back());
+        free_.pop_back();
+      } else {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(width);
+        desc.Height = static_cast<UINT>(height);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags =
+            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT hr = device_->CreateTexture2D(&desc, nullptr,
+                                              texture.GetAddressOf());
+        if (FAILED(hr)) {
+          // Some drivers reject NV12 SRV views; render-target binding alone
+          // is sufficient for the VideoProcessor output and CPU readback.
+          desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+          hr = device_->CreateTexture2D(&desc, nullptr,
+                                        texture.GetAddressOf());
+        }
+        if (FAILED(hr) || !texture) {
+          return nullptr;
+        }
+      }
+    }
+    return std::make_shared<NativeTextureLease>(shared_from_this(),
+                                                std::move(texture), width,
+                                                height);
+  }
+
+  void Release(ComPtr<ID3D11Texture2D> texture, int width, int height) {
+    if (!texture) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (width == width_ && height == height_ &&
+        free_.size() < kMaxPooledTextures) {
+      free_.push_back(std::move(texture));
+    }
+  }
+
+ private:
+  explicit NativeTexturePool(ID3D11Device* device) { device_ = device; }
+  static constexpr std::size_t kMaxPooledTextures = 3;
+  ComPtr<ID3D11Device> device_;
+  std::mutex mutex_;
+  int width_ = 0;
+  int height_ = 0;
+  std::vector<ComPtr<ID3D11Texture2D>> free_;
+};
+
+NativeTextureLease::NativeTextureLease(
+    std::shared_ptr<NativeTexturePool> pool, ComPtr<ID3D11Texture2D> texture,
+    int width, int height)
+    : pool_(std::move(pool)),
+      texture_(std::move(texture)),
+      width_(width),
+      height_(height) {}
+
+NativeTextureLease::~NativeTextureLease() {
+  if (pool_) {
+    pool_->Release(std::move(texture_), width_, height_);
+  }
+}
 
 bool CreateDuplication(const OutputEntry& entry, ID3D11Device* device,
                        ComPtr<IDXGIOutputDuplication>& out) {
@@ -1054,6 +1216,7 @@ class DxgiScreenCapturer final : public ScreenCapturer {
       output_rect_ = selected.desc.DesktopCoordinates;
       rotation_ = selected.desc.Rotation;
       device_ = std::move(device);
+      shared_device_ = device_;
       context_ = std::move(context);
       duplication_ = std::move(duplication);
     }
@@ -1080,12 +1243,23 @@ class DxgiScreenCapturer final : public ScreenCapturer {
       duplication_.Reset();
       context_.Reset();
       device_.Reset();
+      shared_device_.Reset();
     }
   }
 
   bool IsRunning() const override {
     std::lock_guard<std::mutex> lock(mutex_);
     return running_;
+  }
+
+  std::string NativeDeviceType() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return running_ && shared_device_ ? std::string("d3d11") : std::string();
+  }
+
+  void* NativeDeviceHandle() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return running_ && shared_device_ ? shared_device_.Get() : nullptr;
   }
 
   ScreenCaptureConfig Config() const override {
@@ -1163,6 +1337,7 @@ class DxgiScreenCapturer final : public ScreenCapturer {
     int last_cursor_y = 0;
     std::uint64_t frame_index = 0;
     std::uint64_t last_delivery_us = 0;
+    bool logged_native_frame = false;
     const std::uint64_t interval_us =
         static_cast<std::uint64_t>(1000000.0 / config.max_fps);
     bool logged_format_error = false;
@@ -1172,6 +1347,12 @@ class DxgiScreenCapturer final : public ScreenCapturer {
         config.pixel_format == ScreenFrameFormat::Nv12 &&
         gpu_converter.Initialize(device.Get(), context.Get());
     bool gpu_failed = false;
+    std::shared_ptr<NativeTexturePool> texture_pool;
+    if (config.prefer_native_gpu_frames && gpu_available && !gpu_failed &&
+        config.pixel_format == ScreenFrameFormat::Nv12 &&
+        !config.capture_cursor) {
+      texture_pool = NativeTexturePool::Create(device.Get());
+    }
     // Last desktop frame before cursor compositing, used to serve
     // pointer-only updates without another GPU conversion/readback.
     std::vector<std::uint8_t> last_clean_nv12;
@@ -1235,6 +1416,48 @@ class DxgiScreenCapturer final : public ScreenCapturer {
       frame.display_id = display_id;
       frame.buffer_ref = buffer;
       last_delivery_us = now_us;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.captured_frames++;
+        stats_.delivered_frames++;
+        stats_.width = width;
+        stats_.height = height;
+      }
+      if (on_frame) {
+        on_frame(frame);
+      }
+    };
+
+    auto deliver_native_texture = [&](ID3D11Texture2D* texture,
+                                      std::shared_ptr<const void> ownership,
+                                      int width, int height,
+                                      std::chrono::steady_clock::time_point frame_time,
+                                      std::uint64_t now_us) {
+      ++frame_index;
+      ScreenFrame frame;
+      frame.width = width;
+      frame.height = height;
+      frame.format = ScreenFrameFormat::Nv12;
+      frame.native_kind = NativeFrameKind::D3D11Texture;
+      frame.native_handle = texture;
+      frame.buffer_ref = std::move(ownership);
+      frame.data = nullptr;
+      frame.data_stride = 0;
+      frame.stride_y = 0;
+      frame.stride_uv = 0;
+      frame.frame_index = frame_index;
+      frame.timestamp =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              frame_time.time_since_epoch());
+      frame.display_id = display_id;
+      last_delivery_us = now_us;
+      if (!logged_native_frame) {
+        logged_native_frame = true;
+        std::fprintf(stderr,
+                     "screen_capture: delivering native D3D11 NV12 frames "
+                     "(%dx%d, pooled, no CPU readback)\n",
+                     width, height);
+      }
       {
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.captured_frames++;
@@ -1469,6 +1692,26 @@ class DxgiScreenCapturer final : public ScreenCapturer {
       if (target_h < 2) target_h = 2;
 
       if (gpu_available && !gpu_failed) {
+        if (texture_pool && config.prefer_native_gpu_frames &&
+            config.pixel_format == ScreenFrameFormat::Nv12 &&
+            !config.capture_cursor) {
+          std::shared_ptr<NativeTextureLease> lease =
+              texture_pool->Acquire(target_w, target_h);
+          if (lease &&
+              gpu_converter.ConvertToTexture(
+                  texture.Get(), desc.Format, source_w, source_h, oriented_w,
+                  oriented_h, target_w, target_h, rotation, lease->get())) {
+            ID3D11Texture2D* native_texture = lease->get();
+            std::shared_ptr<const void> owner(
+                lease, static_cast<const void*>(native_texture));
+            deliver_native_texture(native_texture, std::move(owner), target_w,
+                                   target_h, frame_time, now_us);
+            continue;
+          }
+          // Native GPU path unavailable/unsupported for this device or
+          // mode; continue with CPU/GPU-vector fallback paths.
+          texture_pool.reset();
+        }
         std::vector<std::uint8_t> nv12;
         if (gpu_converter.Convert(
                 texture.Get(), desc.Format, source_w, source_h, oriented_w,
@@ -1618,6 +1861,7 @@ class DxgiScreenCapturer final : public ScreenCapturer {
   RECT output_rect_{};
   DXGI_MODE_ROTATION rotation_ = DXGI_MODE_ROTATION_IDENTITY;
   ComPtr<ID3D11Device> device_;
+  ComPtr<ID3D11Device> shared_device_;
   ComPtr<ID3D11DeviceContext> context_;
   ComPtr<IDXGIOutputDuplication> duplication_;
   ComPtr<ID3D11Texture2D> staging_;

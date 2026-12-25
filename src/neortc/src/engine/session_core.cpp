@@ -846,6 +846,48 @@ Result<std::unique_ptr<VideoPublisher>> SessionCore::PublishVideo(
       return;
     }
     sender = add_result.MoveValue();
+    // Apply the requested codec preference to the video transceiver before
+    // negotiation. Without this, WebRTC's default codec order may select VP8
+    // even when the caller asked for H.264, bypassing the H.264 hardware
+    // codec path.
+    const char* wanted_codec = "H264";
+    switch (options.codec) {
+      case Codec::VP8:
+        wanted_codec = "VP8";
+        break;
+      case Codec::VP9:
+        wanted_codec = "VP9";
+        break;
+      case Codec::AV1:
+        wanted_codec = "AV1";
+        break;
+      case Codec::H264:
+        wanted_codec = "H264";
+        break;
+    }
+    const webrtc::RtpCapabilities capabilities =
+        factory->GetRtpSenderCapabilities(webrtc::MediaType::VIDEO);
+    std::vector<webrtc::RtpCodecCapability> preferred;
+    for (const auto& capability : capabilities.codecs) {
+      if (capability.name == wanted_codec) {
+        preferred.push_back(capability);
+        break;
+      }
+    }
+    if (!preferred.empty()) {
+      for (const auto& transceiver : pc->GetTransceivers()) {
+        if (transceiver && transceiver->sender() == sender) {
+          auto codec_error = transceiver->SetCodecPreferences(preferred);
+          if (!codec_error.ok()) {
+            publish_error = MapRtcError(
+                codec_error, "failed to set video codec preferences");
+            source->SetState(webrtc::VideoTrackSourceInterface::kEnded);
+            return;
+          }
+          break;
+        }
+      }
+    }
     EnableAbsoluteCaptureTimeExtensions(pc, sender);
     if (options.max_bitrate_kbps.has_value() ||
         options.max_framerate.has_value()) {

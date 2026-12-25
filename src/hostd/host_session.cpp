@@ -953,9 +953,23 @@ struct HostSession::Impl {
       std::lock_guard<std::mutex> lock(mutex);
       hardware_encoder = hardware_encoder_;
     }
+    // Start capture before creating the RTC runtime so the encoder can share
+    // the capture D3D11 device for native GPU surface input (zero-copy).
+    // Capture callbacks before the peer scheduler exists are dropped; that is
+    // harmless for the startup window.
+    StartCapture();
+    neortc::NativeDevice gpu_device;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (capturer_) {
+        gpu_device.type = capturer_->NativeDeviceType();
+        gpu_device.handle = capturer_->NativeDeviceHandle();
+      }
+    }
     neortc::RuntimeConfig runtime_config;
     runtime_config.logger = &rtc_logger_;
     runtime_config.video.hardware_encoder = hardware_encoder;
+    runtime_config.gpu_device = gpu_device;
     auto runtime_result = neortc::Runtime::Create(runtime_config);
     if (!runtime_result) {
       SetSessionError("failed to create RTC runtime: " +
@@ -1318,6 +1332,9 @@ struct HostSession::Impl {
     // keep the NV12 desktop image clean. macOS ScreenCaptureKit embeds the
     // pointer in the video for now.
     capture_config.capture_cursor = false;
+    // Prefer GPU-native D3D11 NV12 textures; the capturer falls back to CPU
+    // frames if the VideoProcessor/pool path is unavailable.
+    capture_config.prefer_native_gpu_frames = true;
 #else
     capture_config.capture_cursor = true;
 #endif

@@ -151,6 +151,7 @@ struct ControllerSession::Impl {
     neortc::RuntimeConfig runtime_config;
     runtime_config.logger = &rtc_logger_;
     runtime_config.video.hardware_decoder = options.hardware_decoder;
+    runtime_config.gpu_device = options.gpu_device;
     auto runtime_result = neortc::Runtime::Create(runtime_config);
     if (!runtime_result) {
       return Fail(signaling::Error{signaling::ErrorCode::Internal,

@@ -240,7 +240,9 @@ class WebRtcI420FrameBuffer
 
 }  // namespace
 
-Result<webrtc::VideoFrame> ToWebRtcVideoFrame(const VideoFrame& frame) {
+Result<webrtc::VideoFrame> ToWebRtcVideoFrame(
+    const VideoFrame& frame, std::optional<std::uint32_t> rtp_timestamp,
+    std::optional<webrtc::ColorSpace> color_space) {
   auto buffer = neortc::detail::VideoFrameAccess::Unwrap(frame);
   if (!buffer) {
     return Error{ErrorCode::InvalidState, "video frame is empty"};
@@ -277,39 +279,23 @@ Result<webrtc::VideoFrame> ToWebRtcVideoFrame(const VideoFrame& frame) {
       webrtc::Clock::GetRealTimeClock()
           ->ConvertTimestampToNtpTime(webrtc::Timestamp::Micros(capture_us))
           .ToMs();
-  return webrtc::VideoFrame::Builder()
-      .set_video_frame_buffer(webrtc_buffer)
+  webrtc::VideoFrame::Builder builder;
+  builder.set_video_frame_buffer(webrtc_buffer)
       .set_timestamp_us(capture_us)
       .set_ntp_time_ms(capture_ntp_ms)
-      .set_rotation(webrtc::kVideoRotation_0)
-      .build();
+      .set_rotation(webrtc::kVideoRotation_0);
+  if (rtp_timestamp.has_value()) {
+    builder.set_rtp_timestamp(*rtp_timestamp);
+  }
+  if (color_space.has_value()) {
+    builder.set_color_space(*color_space);
+  }
+  return builder.build();
 }
 
-Result<VideoFrame> FromWebRtcVideoFrame(const webrtc::VideoFrame& frame) {
-  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> buffer =
-      frame.video_frame_buffer();
-  if (!buffer || buffer->width() <= 0 || buffer->height() <= 0) {
-    return Error{ErrorCode::InvalidState, "empty WebRTC video frame"};
-  }
-  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> owner = buffer;
-  const webrtc::I420BufferInterface* i420 = nullptr;
-  if (buffer->type() == webrtc::VideoFrameBuffer::Type::kI420) {
-    i420 = buffer->GetI420();
-  }
-  if (!i420) {
-    webrtc::scoped_refptr<webrtc::I420BufferInterface> converted =
-        buffer->ToI420();
-    if (!converted) {
-      return Error{ErrorCode::NotSupported,
-                   "failed to convert decoded frame to I420"};
-    }
-    owner = converted;
-    i420 = converted.get();
-  }
-  const std::chrono::microseconds timestamp{frame.timestamp_us()};
-  auto neo_buffer = std::make_shared<WebRtcI420FrameBuffer>(
-      std::move(owner), i420, timestamp);
+namespace {
 
+neortc::VideoFrameTiming ExtractFrameTiming(const webrtc::VideoFrame& frame) {
   neortc::VideoFrameTiming timing;
   const int64_t webrtc_to_steady_us =
       SteadyNowUs() - static_cast<int64_t>(webrtc::TimeMicros());
@@ -345,6 +331,41 @@ Result<VideoFrame> FromWebRtcVideoFrame(const webrtc::VideoFrame& frame) {
     timing.decode_finish_us =
         frame.processing_time()->finish.us() + webrtc_to_steady_us;
   }
+  return timing;
+}
+
+}  // namespace
+
+Result<VideoFrame> FromWebRtcVideoFrame(const webrtc::VideoFrame& frame) {
+  const neortc::VideoFrameTiming timing = ExtractFrameTiming(frame);
+  // Preserve native frames (for example a decoded D3D11/CVPixelBuffer frame
+  // wrapped by a custom decoder) instead of forcing an I420 conversion.
+  if (auto native = GetNeoRtcNativeSource(frame)) {
+    return neortc::detail::VideoFrameAccess::Wrap(std::move(native), timing);
+  }
+  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> buffer =
+      frame.video_frame_buffer();
+  if (!buffer || buffer->width() <= 0 || buffer->height() <= 0) {
+    return Error{ErrorCode::InvalidState, "empty WebRTC video frame"};
+  }
+  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> owner = buffer;
+  const webrtc::I420BufferInterface* i420 = nullptr;
+  if (buffer->type() == webrtc::VideoFrameBuffer::Type::kI420) {
+    i420 = buffer->GetI420();
+  }
+  if (!i420) {
+    webrtc::scoped_refptr<webrtc::I420BufferInterface> converted =
+        buffer->ToI420();
+    if (!converted) {
+      return Error{ErrorCode::NotSupported,
+                   "failed to convert decoded frame to I420"};
+    }
+    owner = converted;
+    i420 = converted.get();
+  }
+  const std::chrono::microseconds timestamp{frame.timestamp_us()};
+  auto neo_buffer = std::make_shared<WebRtcI420FrameBuffer>(
+      std::move(owner), i420, timestamp);
   return neortc::detail::VideoFrameAccess::Wrap(std::move(neo_buffer), timing);
 }
 

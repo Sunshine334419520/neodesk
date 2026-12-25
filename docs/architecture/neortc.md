@@ -26,7 +26,7 @@ pimpl 隔离 libwebrtc 头文件与宏；顶层目录 `src/neortc/`，可独立 
 - 统计、日志、错误模型、线程安全生命周期。
 - **v0 不做音频**（仅保留接口位置，后续版本加入）。
 - **API 异步风格**：事件/回调模型（方法调用立即返回，结果经订阅事件 + `Executor` 回调）；v0 不提供协程 `Task<T>` API。
-- **视频帧**：API 从第一天同时支持 CPU 帧与平台原生（GPU）帧；实现上 CPU 路径先行，macOS 原生零拷贝（CVPixelBuffer/IOSurface）紧随。
+- **视频帧**：API 同时支持 CPU 帧与平台原生（GPU）帧；Windows 支持 D3D11 NV12/BGRA 纹理，macOS 支持 CVPixelBuffer/IOSurface；编解码与显示均可走原生句柄零拷贝，并提供 CPU 转换/软件编解码回退。
 
 ## 2. WebRTC 基线与构建
 
@@ -61,11 +61,12 @@ pimpl 隔离 libwebrtc 头文件与宏；顶层目录 `src/neortc/`，可独立 
 注意事项：
 
 - 硬件 H.264 编解码由 NeoRtc 自己实现并注入 `VideoEncoderFactory` / `VideoDecoderFactory`：
-  - macOS：VideoToolbox C API（`VTCompressionSession` / `VTDecompressionSession`），支持直接消费 `CVPixelBuffer` 原生帧；
-  - Windows：Media Foundation 硬件 MFT（`MFTEnumEx(..., MFT_ENUM_FLAG_HARDWARE, ...)`，NV12 输入 / H.264 输出）；
-  - 统一由 `FallbackVideoEncoder` / `FallbackVideoDecoder` 包装：硬件初始化或配置失败时自动回退 OpenH264 / FFmpeg 软件实现。
+  - macOS：VideoToolbox C API（`VTCompressionSession` / `VTDecompressionSession`），支持直接消费 `CVPixelBuffer` 原生帧，解码输出保留原生 CVPixelBuffer；
+  - Windows：Media Foundation 硬件 MFT（`MFTEnumEx(..., MFT_ENUM_FLAG_HARDWARE, ...)`；解码原生路径允许 D3D11-aware 内置 MFT），支持共享 `ID3D11Device`（`RuntimeConfig::gpu_device`）、`IMFDXGIDeviceManager`、`MFCreateDXGISurfaceBuffer` 原生输入/输出、异步 V2 MFT 事件循环；输出按 `MF_MT_MINIMUM_DISPLAY_APERTURE` 裁剪可见区域；
+  - Microsoft H.264 解码 MFT 需在媒体类型协商前通过 `ICodecAPI` 设置 `CODECAPI_AVLowLatencyMode`（该 MFT 使用 `VT_UI4`），否则会缓存约 20 帧才输出；
+  - 统一由 `FallbackVideoEncoder` / `FallbackVideoDecoder` 包装：硬件初始化/配置失败时自动回退 CPU 输入/输出 MFT 或 OpenH264 / FFmpeg 软件实现。
 - 控制开关位于 `RuntimeConfig::video`（`VideoCodecConfig`）：`hardware_encoder` / `hardware_decoder`，默认均为 `true`；Hostd/Controller 通过各自 Runtime 配置传入，设置界面可分别切换。
-- 硬件解码当前输出 CPU I420（NV12/CVPixelBuffer 经 libyuv 转换），再经现有 VideoSink/VideoSurface 呈现；原生 GPU 帧直通列为后续优化。
+- 解码原生帧通过自定义 `kNative` WebRTC buffer 与 `FromWebRtcVideoFrame` 保留到 `VideoSink` / `VideoSurface`（Windows D3D11 VideoSurface / macOS Metal VideoSurface）；CPU 回退仍以 I420 输出。详见 `docs/architecture/zero-copy.md`。
 - H.264 涉及专利/许可（OpenH264、FFmpeg）；对外分发前需评估。
 - 我们自己的 C++ 代码默认开启 RTTI/异常编译；libwebrtc 默认关闭，pimpl 边界两侧不传播异常与 RTTI 使用。
 - `gn` / `ninja` 使用 WebRTC DEPS 自带的 `buildtools/<platform>/gn` 与 `third_party/ninja/ninja`。
@@ -395,16 +396,16 @@ struct VideoPublishOptions {
   - 真实引擎（`src/neortc/src/engine/`，链接 `libwebrtc.a`）：
     `RuntimeImpl`（独立 WebRTC network/signaling 线程 + PeerConnectionFactory，OpenH264 编码/VP8/VP9 + H264 FFmpeg 解码）、
     `SessionImpl`/`SessionCore`（Unified Plan PeerConnection、Offer/Answer、trickle ICE 排队、状态机、事件 Executor 串行派发）、
-    `DataChannelImpl`（状态/收发/保序回调）、`NeoVideoTrackSource` + `VideoPublisherImpl`（原生 CVPixelBuffer 以 kNative
-    WebRTC buffer 包装，软件编码时按需转 I420）、`RemoteVideoTrackImpl`（解码 I420 零拷贝包装为 NeoRtc VideoFrame）、`GetStats`。
-  - `VideoFrame::FromNative` 支持将平台 `CVPixelBuffer`（NV12/BGRA）封装为 NeoRtc 原生帧（`ToCpuI420` 可按需转换）。
-  - `platform::NativeVideoFrame` 新增 `CpuI420` 渲染输入：Metal `VideoSurface` 将解码后的 CPU I420 上传到
-    IOSurface-backed NV12 `CVPixelBuffer` 后走现有 `CVMetalTextureCache` 路径（软件解码后的必要上传；采集路径本身仍为零拷贝）。
-- 已通过测试：内部队列/事件派发/信令连接器/状态机/校验/视频帧（含真实 CVPixelBuffer 转换）单元测试；`src/signaling` 的
+    `DataChannelImpl`（状态/收发/保序回调）、`NeoVideoTrackSource` + `VideoPublisherImpl`（原生帧以 kNative
+    WebRTC buffer 包装，软件编码时按需转 I420）、`RemoteVideoTrackImpl`（解码帧优先保留 native，CPU I420 零拷贝包装为 NeoRtc VideoFrame）、`GetStats`。
+  - `VideoFrame::FromNative` 支持将平台 D3D11 纹理（NV12/BGRA，含 subresource）与 `CVPixelBuffer`（NV12/BGRA）封装为 NeoRtc 原生帧（`ToCpuI420` / `CopyToCpuNv12` 可按需回退，支持 crop/subresource）。
+  - `platform::NativeVideoFrame` 支持 `D3D11Texture` / `CvPixelBuffer` 原生渲染与 `CpuI420` 回退；`D3D11VideoSurface` 对 padded 纹理按可见区缩放 UV，Metal `VideoSurface` 将 CPU I420 上传到 IOSurface-backed NV12 `CVPixelBuffer` 后走 `CVMetalTextureCache` 路径。
+- 已通过测试：内部队列/事件派发/信令连接器/状态机/校验/视频帧（含 D3D11/CVPixelBuffer 转换与 cropped 纹理数组读回）单元测试；`src/signaling` 的
   protocol + `EnvelopeSignalingTransport` + `SignalingConnector` 环回集成测试；`src/client` 原生帧/CPU I420 →
   `platform::NativeVideoFrame`/`VideoSurface` 适配测试；`neortc_engine_loopback_test` 真实 libwebrtc 双 Session
-  环回（同进程、本地 ICE、DataChannel 回显、合成 I420 → H264 编码 → FFmpeg 解码 → VideoSink、Stats）。
-  `examples/slint_video_metal --loopback` 验证了真实 ScreenCaptureKit 采集 → NeoRtc H264 → 解码 → Metal `VideoSurface` 本机显示。
+  环回（同进程、本地 ICE、DataChannel 回显、合成 I420 → H264 编码 → 解码 → VideoSink、Stats）；
+  Windows `neortc_native_codec_win_test` 验证共享 D3D11 device 下原生 NV12 纹理 → 硬件编码 → 硬件解码 → native D3D11 帧 → VideoSink。
+  `examples/slint_video_metal --loopback` 验证了真实 ScreenCaptureKit 采集 → NeoRtc H264 → 解码 → Metal `VideoSurface` 本机显示（macOS 原生解码直通待 macOS 环境验证）。
 - 里程碑：
   - **P0 骨架**：设计文档 + 公共头文件 + CMake + WebRTC 自动拉取构建产物（已完成；artifact `mac-arm64/libwebrtc.a`）。
   - **P1 引擎环回**：Runtime/Session/手动 SDP+ICE/DataChannel/Executor/线程桥；

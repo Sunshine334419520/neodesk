@@ -51,6 +51,8 @@ if(APPLE)
     "-framework CoreVideo"
     "-framework CoreFoundation"
   )
+elseif(WIN32)
+  target_link_libraries(neortc_internal PRIVATE d3d11)
 endif()
 target_compile_features(neortc_internal PUBLIC cxx_std_20)
 
@@ -203,5 +205,45 @@ if(NEORT_C_BUILD_TESTS)
       PRIVATE neortc NeoBase::neobase GTest::gtest_main)
     target_compile_features(neortc_engine_loopback_test PRIVATE cxx_std_20)
     gtest_discover_tests(neortc_engine_loopback_test)
+
+    if(WIN32)
+      add_executable(neortc_native_codec_win_test
+        tests/native_codec_win_test.cpp)
+      target_include_directories(neortc_native_codec_win_test PRIVATE
+        include src tests)
+      target_link_libraries(neortc_native_codec_win_test
+        PRIVATE neortc NeoBase::neobase GTest::gtest_main)
+      target_compile_features(neortc_native_codec_win_test PRIVATE cxx_std_20)
+      gtest_discover_tests(neortc_native_codec_win_test)
+    endif()
+
+    add_executable(neortc_frame_converter_test tests/frame_converter_test.cpp)
+    target_include_directories(neortc_frame_converter_test PRIVATE
+      include src tests
+      "${NEORT_C_WEBRTC_SRC_DIR}"
+      "${NEORT_C_WEBRTC_GEN_DIR}"
+      "${NEORT_C_WEBRTC_SRC_DIR}/third_party/abseil-cpp"
+      "${NEORT_C_WEBRTC_SRC_DIR}/third_party/libyuv/include")
+    target_compile_definitions(neortc_frame_converter_test PRIVATE
+      NDEBUG
+      WEBRTC_HAVE_SCTP
+      WEBRTC_ENABLE_PROTOBUF=1
+      WEBRTC_STRICT_FIELD_TRIALS=0
+      WEBRTC_USE_H264
+      RTC_ENABLE_VP9
+      RTC_ENABLE_H265
+      ABSL_ALLOCATOR_NOTHROW=1
+      WEBRTC_NON_STATIC_TRACE_EVENT_HANDLERS=0)
+    if(WIN32)
+      target_compile_definitions(neortc_frame_converter_test PRIVATE WEBRTC_WIN)
+    elseif(APPLE)
+      target_compile_definitions(neortc_frame_converter_test PRIVATE WEBRTC_MAC WEBRTC_POSIX)
+    else()
+      target_compile_definitions(neortc_frame_converter_test PRIVATE WEBRTC_POSIX)
+    endif()
+    target_link_libraries(neortc_frame_converter_test
+      PRIVATE neortc NeoBase::neobase GTest::gtest_main)
+    target_compile_features(neortc_frame_converter_test PRIVATE cxx_std_20)
+    gtest_discover_tests(neortc_frame_converter_test)
   endif()
 endif()
