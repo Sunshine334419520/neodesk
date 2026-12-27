@@ -663,6 +663,23 @@ TEST(HostdRealSessionTest, PairApproveControlInputAndVideo) {
   EXPECT_EQ(sink2.first()->width(), 320);
   EXPECT_EQ(sink2.first()->height(), 180);
 
+  auto diag_enabled = client->Call(
+      "host.diagnostics.set_enabled", {{"enabled", true}}, 3000ms);
+  ASSERT_TRUE(diag_enabled.has_value()) << diag_enabled.error().message;
+  ASSERT_TRUE(WaitUntil([&] {
+    auto snapshot = client->Call("host.diagnostics.snapshot", nlohmann::json::object(), 2000ms);
+    if (!snapshot || !snapshot->contains("metrics")) {
+      return false;
+    }
+    const auto& metrics = snapshot->at("metrics");
+    if (!metrics.contains("gauges")) {
+      return false;
+    }
+    const auto& gauges = metrics.at("gauges");
+    return gauges.contains("encode.duration_ms") &&
+           gauges.at("encode.duration_ms").get<double>() > 0.0;
+  }, 5000ms));
+
   auto released = controller->ReleaseControl();
   ASSERT_TRUE(released.has_value()) << released.error().message;
   ASSERT_TRUE(WaitUntil([&] {

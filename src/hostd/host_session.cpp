@@ -194,6 +194,11 @@ class PeerTextChannel final : public signaling::TextChannel {
 
 }  // namespace
 
+struct EncodeStatsState {
+  std::mutex mutex;
+  std::map<std::string, std::pair<double, std::uint32_t>> last;
+};
+
 struct HostSession::Impl {
   struct Peer {
     explicit Peer(std::string peer_id) : id(std::move(peer_id)) {}
@@ -1790,6 +1795,10 @@ struct HostSession::Impl {
   void SetDiagnosticsEnabled(bool enabled) {
     const bool active = metrics_->SetDetailedEnabled(enabled);
     {
+      std::lock_guard<std::mutex> lock(encode_stats_->mutex);
+      encode_stats_->last.clear();
+    }
+    {
       std::lock_guard<std::mutex> lock(mutex);
       last_capture_sample_time_ = {};
       last_capture_sample_frames_ = 0;
@@ -1840,14 +1849,35 @@ struct HostSession::Impl {
       }
     }
     auto metrics = metrics_;
+    auto encode_stats = encode_stats_;
     for (const auto& [peer_id, session] : sessions) {
-      session->GetStats([metrics, peer_id](neortc::Result<neortc::Stats> result) {
+      session->GetStats([metrics, peer_id, encode_stats](
+                            neortc::Result<neortc::Stats> result) {
         if (!result) {
           return;
         }
-        (void)peer_id;
         if (result->video_sender.has_value()) {
           const auto& sender = *result->video_sender;
+          {
+            std::lock_guard<std::mutex> lock(encode_stats->mutex);
+            auto& previous = encode_stats->last[peer_id];
+            const double total_encode_ms = sender.total_encode_time_ms;
+            const std::uint32_t frames_encoded = sender.frames_encoded;
+            double duration_ms = 0.0;
+            if (previous.second > 0 && frames_encoded > previous.second &&
+                total_encode_ms >= previous.first) {
+              duration_ms = (total_encode_ms - previous.first) /
+                            static_cast<double>(frames_encoded -
+                                                previous.second);
+            } else if (frames_encoded > 0 && total_encode_ms > 0.0) {
+              duration_ms =
+                  total_encode_ms / static_cast<double>(frames_encoded);
+            }
+            previous = {total_encode_ms, frames_encoded};
+            if (duration_ms > 0.0) {
+              metrics->SetGauge("encode.duration_ms", duration_ms);
+            }
+          }
           metrics->SetGauge("webrtc.rtt_ms", sender.rtt_ms);
           metrics->SetGauge("webrtc.packet_loss_percent",
                             sender.packet_loss_percent);
@@ -2165,6 +2195,8 @@ struct HostSession::Impl {
   std::chrono::steady_clock::time_point last_capture_sample_time_{};
   std::uint64_t last_capture_sample_frames_ = 0;
   std::uint64_t last_frame_timestamp_us_ = 0;
+  std::shared_ptr<EncodeStatsState> encode_stats_ =
+      std::make_shared<EncodeStatsState>();
   bool has_cursor_shape_ = false;
   std::uint64_t cursor_shape_id_ = 0;
   nlohmann::json cursor_shape_payload_ = nlohmann::json::object();

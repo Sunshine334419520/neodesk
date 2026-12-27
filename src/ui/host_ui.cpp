@@ -491,6 +491,9 @@ void ApplyHostDiagnostics(DiagnosticsWindow& window,
     if (const auto bitrate = lookup.Gauge("encode.bitrate_kbps")) {
       parts.push_back(FormatMetricNumber(*bitrate, 0) + " kbps");
     }
+    if (const auto duration = lookup.Gauge("encode.duration_ms")) {
+      parts.push_back("encode " + FormatMetricNumber(*duration) + " ms");
+    }
     if (lookup.Counter("encode.frames_encoded")) {
       parts.push_back("encoded " +
                       FormatMetricNumber(
