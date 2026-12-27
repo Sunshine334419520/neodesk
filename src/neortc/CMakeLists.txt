@@ -217,6 +217,24 @@ if(NEORT_C_BUILD_TESTS)
       gtest_discover_tests(neortc_native_codec_win_test)
     endif()
 
+    if(APPLE)
+      enable_language(OBJCXX)
+      add_executable(neortc_native_codec_mac_test
+        tests/native_codec_mac_test.mm)
+      set_source_files_properties(tests/native_codec_mac_test.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+      target_include_directories(neortc_native_codec_mac_test PRIVATE
+        include src tests)
+      target_link_libraries(neortc_native_codec_mac_test
+        PRIVATE neortc NeoBase::neobase GTest::gtest_main
+          "-framework CoreFoundation"
+          "-framework CoreVideo"
+          "-framework Foundation"
+          "-framework Metal")
+      target_compile_features(neortc_native_codec_mac_test PRIVATE cxx_std_20)
+      gtest_discover_tests(neortc_native_codec_mac_test)
+    endif()
+
     add_executable(neortc_frame_converter_test tests/frame_converter_test.cpp)
     target_include_directories(neortc_frame_converter_test PRIVATE
       include src tests

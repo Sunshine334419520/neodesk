@@ -88,5 +88,5 @@ neodesk-hostd (Host) ─── WebRTC P2P ─── neodesk-server (v0 HTTP + WS
 - 零拷贝视频链路（Phase 1/2/3）：
   - Windows Host：采集输出池化 D3D11 NV12 纹理（`prefer_native_gpu_frames` + `VideoFrame::FromNative`），共享同一 `ID3D11Device`（`RuntimeConfig::gpu_device`）给 D3D11-aware Media Foundation 硬件编码器，经 `MFCreateDXGISurfaceBuffer` 原生表面输入（支持异步 V2 MFT 的 NeedInput/HaveOutput 事件驱动），失败时回退 CPU NV12 输入 MFT 或 OpenH264 软件编码；CPU 回退通过 staging 读回保留。
   - Windows Controller：D3D11-aware Media Foundation 解码器输出原生 NV12 纹理（按 display aperture 裁剪 macroblock padding），经 native `VideoFrame` → `FromWebRtcVideoFrame` 保留 → `D3D11VideoSurface` SRV 直接采样显示；解码器必须在类型协商前设置 `CODECAPI_AVLowLatencyMode`（`VT_UI4`）以避免 Microsoft H.264 解码 MFT 缓存约 20 帧；硬件/原生路径不可用时回退 CPU I420/软件解码。
-  - macOS：VideoToolbox 编码消费原生 CVPixelBuffer；解码输出原生 CVPixelBuffer 直通 `MetalVideoSurface`（已实现，待 macOS 环境验证）；CPU I420 回退保留。
+  - macOS：VideoToolbox 编码消费原生 CVPixelBuffer；解码输出原生 CVPixelBuffer 直通 `MetalVideoSurface`（已实现，已在 macOS 上通过原生 CVPixelBuffer 环回与 `CVMetalTextureCache` 纹理创建测试验证）；CPU I420 回退保留。
   - 详见 `docs/architecture/zero-copy.md`。

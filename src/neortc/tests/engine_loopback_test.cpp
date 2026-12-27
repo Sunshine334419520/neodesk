@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "media/video_frame_buffer.h"
 #include "neortc/neortc.h"
 
 namespace {
@@ -336,13 +337,35 @@ void RunDataChannelAndVideoLoopback(neortc::RuntimeConfig host_config,
   ASSERT_GT(decoded->width(), 0);
   EXPECT_EQ(decoded->width(), 320);
   EXPECT_EQ(decoded->height(), 180);
-  EXPECT_EQ(decoded->format(), neortc::PixelFormat::I420);
-  EXPECT_EQ(decoded->memory_type(), neortc::MemoryType::Cpu);
-  ASSERT_GE(decoded->plane_count(), 3u);
-  ASSERT_FALSE(decoded->plane(0).empty());
-  // Decoded zero-copy I420 buffers may use a padded stride (for example 384
-  // for a 320px-wide frame on Windows).
-  EXPECT_GE(decoded->stride(0), 320);
+  if (decoded->memory_type() == neortc::MemoryType::Native) {
+    // Hardware decoders may deliver a native GPU buffer (VideoToolbox
+    // CVPixelBuffer on macOS, D3D11 texture on Windows) all the way to the
+    // sink. Its CPU fallback conversion must still yield valid I420.
+    auto internal = neortc::detail::VideoFrameAccess::Unwrap(*decoded);
+    ASSERT_NE(internal, nullptr);
+    EXPECT_EQ(decoded->plane_count(), 0u);
+    EXPECT_TRUE(decoded->format() == neortc::PixelFormat::NV12 ||
+                decoded->format() == neortc::PixelFormat::BGRA);
+    EXPECT_FALSE(internal->native_handle_type().empty());
+    EXPECT_NE(internal->native_handle(), nullptr);
+    auto cpu_frame = decoded->ToCpuI420();
+    ASSERT_TRUE(cpu_frame.has_value()) << cpu_frame.error().message;
+    EXPECT_EQ(cpu_frame->format(), neortc::PixelFormat::I420);
+    EXPECT_EQ(cpu_frame->memory_type(), neortc::MemoryType::Cpu);
+    EXPECT_EQ(cpu_frame->width(), 320);
+    EXPECT_EQ(cpu_frame->height(), 180);
+    ASSERT_GE(cpu_frame->plane_count(), 3u);
+    ASSERT_FALSE(cpu_frame->plane(0).empty());
+    EXPECT_GE(cpu_frame->stride(0), 320);
+  } else {
+    EXPECT_EQ(decoded->format(), neortc::PixelFormat::I420);
+    EXPECT_EQ(decoded->memory_type(), neortc::MemoryType::Cpu);
+    ASSERT_GE(decoded->plane_count(), 3u);
+    ASSERT_FALSE(decoded->plane(0).empty());
+    // Decoded zero-copy I420 buffers may use a padded stride (for example 384
+    // for a 320px-wide frame on Windows).
+    EXPECT_GE(decoded->stride(0), 320);
+  }
 
   // Verify video stats eventually report encoded and decoded frames.
   bool sender_stats_ok = false;

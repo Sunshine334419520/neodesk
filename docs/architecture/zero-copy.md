@@ -1,7 +1,8 @@
 # 零拷贝视频链路架构
 
-> 状态：Phase 1/2/3 已实现；Windows 路径已通过真实硬件编解码环回验证，macOS
-> 原生解码显示路径已实现、待在 macOS 环境验证 · 记录于 2026-12-25
+> 状态：Phase 1/2/3 已实现；Windows 与 macOS 路径均已通过真实硬件编解码环回验证
+> （macOS 原生解码→CVMetalTextureCache 纹理创建与 CPU 回退转换已由自动化测试覆盖；
+> 真实窗口上屏效果待在交互桌面目视确认） · 记录于 2026-12-26
 >
 > 目标：媒体稳态路径上消除 CPU 整帧拷贝、GPU↔CPU 回读/上传和重复格式转换；
 > GPU 句柄/引用在采集、编码、解码、显示之间直接传递，必要的转换集中在 GPU
@@ -120,7 +121,7 @@
 
 ┌───────────────────────────── macOS Controller（neodesk）─────────────────────┐
 │  VideoToolbox decode → CVImageBuffer (CVPixelBuffer, IOSurface NV12)         │
-│    ├─ 原生路径（已实现，待 macOS 验证）: retain CVPixelBuffer →              │
+│    ├─ 原生路径（已实现并验证）: retain CVPixelBuffer →                      │
 │    │    native VideoFrame → FromWebRtcVideoFrame 保留 native →               │
 │    │    NativeFrameKind::CvPixelBuffer → MetalVideoSurface:                  │
 │    │    CVMetalTextureCacheCreateTextureFromImage → MTLTexture 直接采样 →     │
@@ -150,7 +151,7 @@
 | `FromWebRtcVideoFrame` | `frame_converter.cpp` | 优先保留 native source，CPU I420 零拷贝包装 |
 | `VideoSurfaceSink::ToNativeVideoFrame` | `video_presenter.cpp` | 映射 `D3D11Texture`/`CvPixelBuffer` native（含 subresource） |
 | `D3D11VideoSurface` | `video_surface_d3d11.cpp` | 同 device 原生 D3D11Texture NV12/BGRA SRV 直接采样显示，支持裁剪 UV 缩放与纹理数组 slice；CPU I420 回退保留 |
-| `MetalVideoSurface` | `video_surface_metal.mm` | 已有 CVPixelBuffer `CVMetalTextureCache` 零拷贝分支；VideoToolbox 解码器已直接输出原生 CVPixelBuffer（待 macOS 验证） |
+| `MetalVideoSurface` | `video_surface_metal.mm` | 已有 CVPixelBuffer `CVMetalTextureCache` 零拷贝分支；VideoToolbox 解码器已直接输出原生 CVPixelBuffer（`neortc_native_codec_mac_test` 验证 IOSurface/Metal 兼容与纹理创建） |
 
 ## 4. 回退策略矩阵
 
@@ -179,7 +180,7 @@
     `IMFMediaBuffer`（`supports_native_handle=true` 避免 WebRTC 提前转 I420）；
   - HostSession 启用 Windows native 采集选项；
   - 单测：native frame 保留、Windows D3D11 读回回退、采集 native 路径。
-- **Phase 2（已实现；Windows 已验证，macOS 待验证）**
+- **Phase 2（已实现；Windows / macOS 已验证）**
   - Windows Controller：D3D11-aware MF 解码器（共享 D3D11 device，经
     `RuntimeConfig::gpu_device` 传入）输出原生 NV12 纹理；`FromWebRtcVideoFrame`
     保留 native，`video_presenter` 传递 subresource，`D3D11VideoSurface` 原生 SRV
@@ -218,6 +219,14 @@
   验证 cropped NV12 纹理数组读回与 subresource/UV 平面定位；
 - 所有测试（loopback、hostd real session、platform capture/surface）通过；
 - macOS Host 保持 Camera→VideoToolbox 零拷贝；macOS Controller 解码→Metal
-  显示无 CPU 中转已实现，待在 macOS 环境构建并运行测试验证；
+  显示无 CPU 中转已实现，并在 macOS 上通过构建与自动化测试验证：
+  `neortc_native_codec_mac_test` 走通原生 CVPixelBuffer → VideoToolbox 编码 →
+  WebRTC → VideoToolbox 硬件解码 → 原生 CVPixelBuffer → VideoSink 环回，确认
+  解码帧为 `cvpixelbuffer` 原生 NV12、IOSurface-backed、Metal-compatible
+  （`CVMetalTextureCacheCreateTextureFromImage` 生成 Y/UV 纹理成功）、持有期间
+  跨帧不被回收，且 `ToCpuI420` 回退保留图像内容；`neortc_engine_loopback_test`
+  的硬件解码用例接受原生帧并验证 CPU 回退；`neodesk_platform_video_surface_test`
+  验证 Metal 表面对原生 CVPixelBuffer 的提交、retain 与统计；真实窗口上屏
+  效果待在交互桌面目视确认；
 - `docs/architecture/remote-control.md`、`screen-capture.md`、`neortc.md`
   与本文件状态保持同步。

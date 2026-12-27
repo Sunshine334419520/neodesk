@@ -4,6 +4,11 @@
 #include <memory>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreVideo/CoreVideo.h>
+#endif
+
 #include "platform/video_surface.h"
 
 namespace {
@@ -63,5 +68,55 @@ TEST(PlatformVideoSurfaceTest, ConfigAndStatsRoundTrip) {
   EXPECT_EQ(after.height, kHeight);
   surface->Detach();
 }
+
+#if defined(__APPLE__)
+TEST(PlatformVideoSurfaceTest, SubmitsNativeCvPixelBufferFrame) {
+  auto surface = CreateNativeVideoSurface();
+  ASSERT_NE(surface, nullptr);
+  constexpr int kWidth = 16;
+  constexpr int kHeight = 16;
+  CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+      kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  ASSERT_NE(attrs, nullptr);
+  int format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  CFNumberRef format_number =
+      CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &format);
+  CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, format_number);
+  CFRelease(format_number);
+  CFMutableDictionaryRef io_surface = CFDictionaryCreateMutable(
+      kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, io_surface);
+  CFRelease(io_surface);
+  CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey,
+                       kCFBooleanTrue);
+  CVPixelBufferRef pixel_buffer = nullptr;
+  ASSERT_EQ(CVPixelBufferCreate(kCFAllocatorDefault, kWidth, kHeight,
+                                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                attrs, &pixel_buffer),
+            kCVReturnSuccess);
+  CFRelease(attrs);
+  ASSERT_NE(pixel_buffer, nullptr);
+
+  NativeVideoFrame frame;
+  frame.kind = NativeFrameKind::CvPixelBuffer;
+  frame.handle = pixel_buffer;
+  frame.width = kWidth;
+  frame.height = kHeight;
+  frame.timestamp_us = 77;
+  surface->SubmitFrame(frame);
+  // The surface retains the buffer, so the caller can release its reference
+  // immediately after SubmitFrame returns.
+  CVPixelBufferRelease(pixel_buffer);
+
+  const auto stats = surface->Stats();
+  EXPECT_EQ(stats.submitted_frames, 1u);
+  EXPECT_EQ(stats.dropped_frames, 0u);
+  EXPECT_EQ(stats.width, kWidth);
+  EXPECT_EQ(stats.height, kHeight);
+  surface->Detach();
+}
+#endif
 
 }  // namespace

@@ -405,7 +405,8 @@ struct VideoPublishOptions {
   `platform::NativeVideoFrame`/`VideoSurface` 适配测试；`neortc_engine_loopback_test` 真实 libwebrtc 双 Session
   环回（同进程、本地 ICE、DataChannel 回显、合成 I420 → H264 编码 → 解码 → VideoSink、Stats）；
   Windows `neortc_native_codec_win_test` 验证共享 D3D11 device 下原生 NV12 纹理 → 硬件编码 → 硬件解码 → native D3D11 帧 → VideoSink。
-  `examples/slint_video_metal --loopback` 验证了真实 ScreenCaptureKit 采集 → NeoRtc H264 → 解码 → Metal `VideoSurface` 本机显示（macOS 原生解码直通待 macOS 环境验证）。
+  macOS `neortc_native_codec_mac_test` 验证原生 CVPixelBuffer → VideoToolbox 编码 → WebRTC → VideoToolbox 硬件解码 → native CVPixelBuffer → VideoSink（IOSurface-backed、Metal-compatible、`CVMetalTextureCache` 纹理创建成功，CPU 回退转换保留图像）；
+  `examples/slint_video_metal --loopback` 验证了真实 ScreenCaptureKit 采集 → NeoRtc H264 → 解码 → Metal `VideoSurface` 本机显示。
 - 里程碑：
   - **P0 骨架**：设计文档 + 公共头文件 + CMake + WebRTC 自动拉取构建产物（已完成；artifact `mac-arm64/libwebrtc.a`）。
   - **P1 引擎环回**：Runtime/Session/手动 SDP+ICE/DataChannel/Executor/线程桥；
